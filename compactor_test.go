@@ -3,6 +3,7 @@ package litestream_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -88,6 +89,62 @@ func TestCompactor_Compact(t *testing.T) {
 			t.Errorf("TXID range=%d-%d, want 1-3", info.MinTXID, info.MaxTXID)
 		}
 	})
+
+	t.Run("SkipsCoveredInput", func(t *testing.T) {
+		client := file.NewReplicaClient(t.TempDir())
+		compactor := litestream.NewCompactor(client, slog.Default())
+		createTestLTXFile(t, client, 1, 0x30d, 0x319)
+		createTestLTXFile(t, client, 1, 0x30e, 0x319)
+		createTestLTXFile(t, client, 1, 0x31a, 0x31a)
+
+		info, err := compactor.Compact(t.Context(), 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireCompactedRange(t, client, info, 0x30d, 0x31a)
+	})
+
+	t.Run("StopsAtGap", func(t *testing.T) {
+		client := file.NewReplicaClient(t.TempDir())
+		compactor := litestream.NewCompactor(client, slog.Default())
+		createTestLTXFile(t, client, 2, 0x1116, 0x131e)
+		createTestLTXFile(t, client, 2, 0x1320, 0x1326)
+
+		info, err := compactor.Compact(t.Context(), 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireCompactedRange(t, client, info, 0x1116, 0x131e)
+
+		info, err = compactor.Compact(t.Context(), 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireCompactedRange(t, client, info, 0x1320, 0x1326)
+
+		if _, err := compactor.Compact(t.Context(), 3); !errors.Is(err, litestream.ErrNoCompaction) {
+			t.Fatalf("a third compaction returned %v, want ErrNoCompaction", err)
+		}
+	})
+}
+
+func requireCompactedRange(t *testing.T, client litestream.ReplicaClient, info *ltx.FileInfo, minTXID, maxTXID ltx.TXID) {
+	t.Helper()
+	if info.MinTXID != minTXID || info.MaxTXID != maxTXID {
+		t.Fatalf("compacted %s, want %s", ltx.FormatFilename(info.MinTXID, info.MaxTXID), ltx.FormatFilename(minTXID, maxTXID))
+	}
+	rc, err := client.OpenLTXFile(t.Context(), info.Level, info.MinTXID, info.MaxTXID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rc.Close() }()
+	hdr, _, err := ltx.PeekHeader(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr.MinTXID != minTXID || hdr.MaxTXID != maxTXID {
+		t.Fatalf("file %s holds %s", ltx.FormatFilename(minTXID, maxTXID), ltx.FormatFilename(hdr.MinTXID, hdr.MaxTXID))
+	}
 }
 
 func TestCompactor_CompactClosesPipeOnWriteError(t *testing.T) {

@@ -102,6 +102,9 @@ func (c *Compactor) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo
 }
 
 // Compact compacts source level files into the destination level.
+// It skips a source file whose txids an earlier one already covers and stops
+// before the first txid gap, so the next compaction starts its own file past
+// the gap instead of merging across it.
 // Returns ErrNoCompaction if there are no files to compact.
 func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) {
 	srcLevel := dstLevel - 1
@@ -118,6 +121,27 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 	}
 	defer itr.Close()
 
+	var infos []ltx.FileInfo
+	for itr.Next() {
+		info := *itr.Item()
+		if len(infos) == 0 {
+			infos = append(infos, info)
+			continue
+		}
+		reach := infos[len(infos)-1].MaxTXID
+		if info.MaxTXID <= reach {
+			continue
+		}
+		if info.MinTXID > reach+1 {
+			c.logger.Warn("compaction stops at a txid gap", "level", srcLevel, "through", reach.String(), "next", ltx.FormatFilename(info.MinTXID, info.MaxTXID))
+			break
+		}
+		infos = append(infos, info)
+	}
+	if len(infos) == 0 {
+		return nil, ErrNoCompaction
+	}
+
 	var rdrs []io.Reader
 	defer func() {
 		for _, rd := range rdrs {
@@ -127,17 +151,8 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 		}
 	}()
 
-	var minTXID, maxTXID ltx.TXID
-	for itr.Next() {
-		info := itr.Item()
-
-		if minTXID == 0 || info.MinTXID < minTXID {
-			minTXID = info.MinTXID
-		}
-		if maxTXID == 0 || info.MaxTXID > maxTXID {
-			maxTXID = info.MaxTXID
-		}
-
+	minTXID, maxTXID := infos[0].MinTXID, infos[len(infos)-1].MaxTXID
+	for _, info := range infos {
 		if c.LocalFileOpener != nil {
 			if f, err := c.LocalFileOpener(srcLevel, info.MinTXID, info.MaxTXID); err == nil {
 				rdrs = append(rdrs, f)
@@ -152,9 +167,6 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 			return nil, fmt.Errorf("open ltx file: %w", err)
 		}
 		rdrs = append(rdrs, internal.NewResumableReader(ctx, c.client, info.Level, info.MinTXID, info.MaxTXID, info.Size, f, c.logger))
-	}
-	if len(rdrs) == 0 {
-		return nil, ErrNoCompaction
 	}
 
 	pr, pw := io.Pipe()

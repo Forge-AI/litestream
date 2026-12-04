@@ -394,6 +394,9 @@ func TestPageMap_AFailedPublishKeepsTheLocalCopyAndLeavesTheBucketMapForTheNextP
 	if err != nil {
 		t.Fatal(err)
 	}
+	if l1.MinTXID != failed.MaxTXID+1 {
+		t.Fatalf("the compaction after a failed map upload starts at %s, want %s past the uploaded file", l1.MinTXID, failed.MaxTXID+1)
+	}
 	if m := rig.requireMap(t, ctx); m.TXID != l1.MaxTXID {
 		t.Fatalf("map after the failed upload's next write is at %s, want %s", m.TXID, l1.MaxTXID)
 	}
