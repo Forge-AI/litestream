@@ -135,6 +135,11 @@ type Store struct {
 	// copy's absent segments through before it reads the file raw.
 	FaultSocket string
 
+	// FullSnapshotKeepsAQuarterFree makes every managed database refuse a
+	// full snapshot whose staged LTX file would leave under a quarter of the
+	// disk free.
+	FullSnapshotKeepsAQuarterFree bool
+
 	// RetentionEnabled controls whether Litestream actively deletes old files
 	// during retention enforcement. When false, cloud provider lifecycle
 	// policies handle retention instead. Local file cleanup still occurs.
@@ -192,6 +197,7 @@ func NewStore(dbs []*DB, levels CompactionLevels) *Store {
 		db.ShutdownSyncTimeout = s.ShutdownSyncTimeout
 		db.ShutdownSyncInterval = s.ShutdownSyncInterval
 		db.VerifyCompaction = s.VerifyCompaction
+		db.FullSnapshotKeepsAQuarterFree = s.FullSnapshotKeepsAQuarterFree
 		db.RetentionEnabled = s.RetentionEnabled && db.RetentionEnabled
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
@@ -316,6 +322,7 @@ func (s *Store) RegisterDB(db *DB) (*DB, error) {
 	db.ShutdownSyncInterval = s.ShutdownSyncInterval
 	db.VerifyCompaction = s.VerifyCompaction
 	db.FaultSocket = s.FaultSocket
+	db.FullSnapshotKeepsAQuarterFree = s.FullSnapshotKeepsAQuarterFree
 	db.RetentionEnabled = s.RetentionEnabled && db.RetentionEnabled
 	db.Done = s.done
 
@@ -706,6 +713,17 @@ func (s *Store) SetFaultSocket(socket string) {
 	s.FaultSocket = socket
 	for _, db := range s.dbs {
 		db.FaultSocket = socket
+	}
+}
+
+// SetFullSnapshotKeepsAQuarterFree updates the full snapshot free-space
+// guard and propagates it to all managed databases.
+func (s *Store) SetFullSnapshotKeepsAQuarterFree(v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.FullSnapshotKeepsAQuarterFree = v
+	for _, db := range s.dbs {
+		db.FullSnapshotKeepsAQuarterFree = v
 	}
 }
 
