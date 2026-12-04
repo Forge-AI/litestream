@@ -3397,7 +3397,6 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		// continues that file the way a hand-over does.
 		exec.state.handover = Handover{TXID: exec.pos.TXID}
 		result, err = db.verifyAndSyncWithExecutor(ctx, true, exec, 0)
-		exec.state.handover = Handover{}
 		if err != nil {
 			return false, fmt.Errorf("cannot copy wal after passive checkpoint: %w", err)
 		}
