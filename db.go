@@ -78,7 +78,6 @@ type DB struct {
 	notify      chan struct{} // closes on WAL change
 	chkMu       sync.RWMutex  // checkpoint lock
 	opened      bool          // true if Open() was called and Close() not yet called
-	openedAt    time.Time
 	syncState   syncState
 	syncDiag    diagState
 	moved       atomic.Int64
@@ -1056,6 +1055,7 @@ func (db *DB) Open() (err error) {
 	db.compactor.VerifyCompaction = db.VerifyCompaction
 	db.compactor.RetentionEnabled = db.RetentionEnabled
 	db.compactor.client = db.Replica.Client
+	db.compactor.baseTXID = db.BaseTXID
 	db.compactor.forgetHolds()
 	db.baseDropped.Store(false)
 
@@ -1068,7 +1068,6 @@ func (db *DB) Open() (err error) {
 	// Mark as opened only after successful initialization.
 	db.mu.Lock()
 	db.opened = true
-	db.openedAt = time.Now()
 	db.mu.Unlock()
 
 	return nil
@@ -2594,7 +2593,9 @@ func (db *DB) wroteL0(info ltx.FileInfo) {
 	db.maxLTXFileInfos.Lock()
 	db.maxLTXFileInfos.m[0] = &info
 	db.maxLTXFileInfos.Unlock()
-	db.owe(SnapshotLevel)
+	if db.BaseTXID == 0 {
+		db.owe(SnapshotLevel)
+	}
 }
 
 func (db *DB) newSyncExecutor(ctx context.Context) (*syncExecutor, error) {

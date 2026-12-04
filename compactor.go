@@ -52,7 +52,8 @@ type Compactor struct {
 	// If nil, max file info is not cached.
 	CacheSetter func(level int, info *ltx.FileInfo)
 
-	holds holdState
+	baseTXID ltx.TXID
+	holds    holdState
 }
 
 // NewCompactor creates a new Compactor with the given client and logger.
@@ -113,7 +114,7 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 	if err != nil {
 		return nil, fmt.Errorf("cannot determine max ltx file for destination level: %w", err)
 	}
-	seekTXID := prevMaxInfo.MaxTXID + 1
+	seekTXID := max(prevMaxInfo.MaxTXID, c.baseTXID) + 1
 
 	itr, err := c.client.LTXFiles(ctx, srcLevel, seekTXID, false)
 	if err != nil {

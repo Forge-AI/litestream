@@ -81,8 +81,11 @@ func TestDB_BaseTXIDContinuesAChildWhoseReplicaHoldsNoFile(t *testing.T) {
 	if err := child.Replica.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CompactDB(ctx, child, store.SnapshotLevel()); !errors.Is(err, litestream.ErrCompactionTooEarly) {
-		t.Fatalf("a child past its base takes its first snapshot one snapshot interval after it opened on that base, as if the base were its snapshot: %v", err)
+	if _, err := store.CompactDB(ctx, child, store.SnapshotLevel()); !errors.Is(err, litestream.ErrNoCompaction) {
+		t.Fatalf("a child past its base never snapshots: %v", err)
+	}
+	if _, err := store.CompactDB(ctx, child, due); !errors.Is(err, litestream.ErrNoCompaction) {
+		t.Fatalf("a child past its base never snapshots even when due: %v", err)
 	}
 
 	itr, err := client.LTXFiles(ctx, 0, 0, false)

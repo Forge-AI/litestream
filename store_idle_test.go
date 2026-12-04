@@ -424,11 +424,12 @@ func (db *countedDB) write(t *testing.T, store *Store, i int) {
 
 type countedClient struct {
 	ReplicaClient
-	calls    atomic.Int64
-	lists    atomic.Int64
-	writes   atomic.Int64
-	refusing atomic.Bool
-	down     *atomic.Bool
+	calls          atomic.Int64
+	lists          atomic.Int64
+	writes         atomic.Int64
+	snapshotWrites atomic.Int64
+	refusing       atomic.Bool
+	down           *atomic.Bool
 }
 
 func (c *countedClient) call() error {
@@ -462,6 +463,9 @@ func (c *countedClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 func (c *countedClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
 	if err := c.call(); err != nil {
 		return nil, err
+	}
+	if level == SnapshotLevel {
+		c.snapshotWrites.Add(1)
 	}
 	info, err := c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
 	if err == nil {

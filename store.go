@@ -446,7 +446,7 @@ func (s *Store) payLevel(ctx context.Context, db *DB, lvl *CompactionLevel) (sti
 	if !db.IsOpen() {
 		return false
 	}
-	if lvl.Level != SnapshotLevel {
+	if lvl.Level != SnapshotLevel && db.BaseTXID == 0 {
 		if snapshotInfo, err := db.MaxLTXFileInfo(ctx, SnapshotLevel); err == nil && snapshotInfo.MaxTXID == 0 {
 			return true
 		}
@@ -863,6 +863,9 @@ func (s *Store) CompactDB(ctx context.Context, db *DB, lvl *CompactionLevel) (*l
 	}
 
 	dstLevel := lvl.Level
+	if dstLevel == SnapshotLevel && db.BaseTXID > 0 {
+		return nil, ErrNoCompaction
+	}
 
 	// Ensure we are not re-compacting before the most recent compaction time.
 	prevCompactionAt := lvl.PrevCompactionAt(time.Now())
@@ -875,9 +878,6 @@ func (s *Store) CompactDB(ctx context.Context, db *DB, lvl *CompactionLevel) (*l
 	dstInfo, err := db.MaxLTXFileInfo(ctx, dstLevel)
 	if err != nil {
 		return nil, fmt.Errorf("fetch dst level info: %w", err)
-	}
-	if dstLevel == SnapshotLevel && dstInfo.MaxTXID < db.BaseTXID {
-		dstInfo = ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: db.BaseTXID, CreatedAt: db.openedAt}
 	}
 	if dstInfo.CreatedAt.After(prevCompactionAt) {
 		return nil, ErrCompactionTooEarly
@@ -918,7 +918,7 @@ func (s *Store) CompactDB(ctx context.Context, db *DB, lvl *CompactionLevel) (*l
 		snapshotInfo, err := db.MaxLTXFileInfo(ctx, SnapshotLevel)
 		if err != nil {
 			return nil, fmt.Errorf("fetch snapshot level info: %w", err)
-		} else if srcInfo.MaxTXID <= snapshotInfo.MaxTXID {
+		} else if srcInfo.MaxTXID <= max(snapshotInfo.MaxTXID, db.BaseTXID) {
 			return nil, ErrNoCompaction
 		} else if snapshotInfo.CreatedAt.After(prevCompactionAt) {
 			return nil, ErrCompactionTooEarly
