@@ -14,10 +14,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/ltx"
@@ -91,7 +93,7 @@ func TestSegmentFaults_AFailedFaultFailsTheRead(t *testing.T) {
 	require.ErrorContains(t, faults.ensure(context.Background(), 1), "no lane here follows it")
 }
 
-func TestSegmentFaults_PageStreamsOnceAndPropagatesErrors(t *testing.T) {
+func TestSegmentFaults_PageStreamsEachAbsentSegmentOnce(t *testing.T) {
 	const pageSize = 4096
 	dir := t.TempDir()
 	path := filepath.Join(dir, "db")
@@ -99,9 +101,12 @@ func TestSegmentFaults_PageStreamsOnceAndPropagatesErrors(t *testing.T) {
 	binary.LittleEndian.PutUint32(states[0:], segmentPresent)
 	require.NoError(t, os.WriteFile(path+"-segments", states, 0o600))
 
-	seg1 := make([]byte, segmentPages*pageSize)
-	for i := range segmentPages {
-		binary.LittleEndian.PutUint32(seg1[i*pageSize:], uint32(segmentPages+i+1))
+	segmentBytes := func(segment uint32) []byte {
+		b := make([]byte, segmentPages*pageSize)
+		for i := range segmentPages {
+			binary.LittleEndian.PutUint32(b[i*pageSize:], segment*segmentPages+uint32(i)+1)
+		}
+		return b
 	}
 
 	socket := faultSocketPath(t)
@@ -128,13 +133,8 @@ func TestSegmentFaults_PageStreamsOnceAndPropagatesErrors(t *testing.T) {
 		}
 		requests = append(requests, req.Segment)
 		mu.Unlock()
-
-		if req.Segment == 2 {
-			http.Error(w, "no lane here follows it", http.StatusServiceUnavailable)
-			return
-		}
 		w.Header().Set("Content-Type", "application/octet-stream")
-		_, _ = w.Write(seg1)
+		_, _ = w.Write(segmentBytes(req.Segment))
 	})}
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(func() { _ = server.Close() })
@@ -142,32 +142,25 @@ func TestSegmentFaults_PageStreamsOnceAndPropagatesErrors(t *testing.T) {
 	faults, err := (&DB{path: path, pageSize: pageSize, FaultSocket: socket}).segmentFaults()
 	require.NoError(t, err)
 	defer faults.close()
+	faults.prefetch(5 * segmentPages)
 
-	p, err := faults.page(context.Background(), 1)
-	require.NoError(t, err)
-	require.Nil(t, p)
-
-	p, err = faults.page(context.Background(), segmentPages+1)
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(seg1[:pageSize], p))
-
-	p, err = faults.page(context.Background(), 2*segmentPages)
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(seg1[(segmentPages-1)*pageSize:], p))
-
-	p, err = faults.page(context.Background(), 4*segmentPages+1)
-	require.NoError(t, err)
-	require.Nil(t, p)
-
-	_, err = faults.page(context.Background(), 2*segmentPages+1)
-	require.ErrorContains(t, err, "no lane here follows it")
-	require.ErrorContains(t, err, "503")
+	for pgno := uint32(1); pgno <= 5*segmentPages; pgno++ {
+		p, err := faults.page(context.Background(), pgno)
+		require.NoError(t, err)
+		segment := (pgno - 1) / segmentPages
+		if segment == 1 || segment == 2 {
+			require.Equal(t, pgno, binary.LittleEndian.Uint32(p), "page %d", pgno)
+			continue
+		}
+		require.Nil(t, p, "page %d", pgno)
+	}
 
 	mu.Lock()
+	defer mu.Unlock()
 	require.Empty(t, badPath)
 	require.Empty(t, badLane)
+	slices.Sort(requests)
 	require.Equal(t, []uint32{1, 2}, requests)
-	mu.Unlock()
 }
 
 func TestSnapshot_LevelStreamsAbsentSegments(t *testing.T) {
@@ -287,7 +280,7 @@ func TestSnapshot_ConcurrentWriteDoesNotLeakIntoSnapshot(t *testing.T) {
 	mu.Lock()
 	require.True(t, raced)
 	require.NoError(t, writeErr)
-	require.Equal(t, []uint32{1, 2}, pages)
+	require.ElementsMatch(t, []uint32{1, 2}, pages)
 	require.Empty(t, faults)
 	mu.Unlock()
 
@@ -359,7 +352,7 @@ func TestSnapshot_Pages204ReadsSegmentFromFile(t *testing.T) {
 
 	mu.Lock()
 	require.NoError(t, handlerErr)
-	require.Equal(t, []uint32{1, 2}, pages)
+	require.ElementsMatch(t, []uint32{1, 2}, pages)
 	require.Empty(t, faults)
 	mu.Unlock()
 
@@ -441,6 +434,318 @@ func TestSnapshot_WholeDatabaseNeverDialsFaultSocket(t *testing.T) {
 	require.Zero(t, dialed.Load())
 }
 
+func TestSnapshot_PagesKeepsFourInFlight(t *testing.T) {
+	ctx := t.Context()
+	absent := []uint32{1, 2, 4, 5, 6, 7, 8, 9}
+	release := make(map[uint32]chan struct{}, len(absent))
+	for _, seg := range absent {
+		release[seg] = make(chan struct{})
+	}
+	released := make(map[uint32]bool, len(absent))
+	var (
+		mu         sync.Mutex
+		held       int
+		maxHeld    int
+		requested  []uint32
+		badPath    []string
+		handlerErr error
+	)
+	unlock := func(seg uint32) {
+		mu.Lock()
+		already := released[seg]
+		released[seg] = true
+		mu.Unlock()
+		if !already {
+			close(release[seg])
+		}
+	}
+
+	arrived := make(chan uint32, len(absent)+8)
+	fix := newLazySnapshotFixtureWithExtraRows(t, absent, true, 2200, func(fix *lazySnapshotFixture) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				mu.Lock()
+				handlerErr = err
+				mu.Unlock()
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var req faultReq
+			if err := json.Unmarshal(body, &req); err != nil {
+				mu.Lock()
+				handlerErr = err
+				mu.Unlock()
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if r.URL.Path != "/pages" {
+				mu.Lock()
+				badPath = append(badPath, r.URL.Path)
+				mu.Unlock()
+				http.Error(w, "unexpected path", http.StatusNotFound)
+				return
+			}
+			ch, ok := release[req.Segment]
+			if !ok {
+				mu.Lock()
+				handlerErr = fmt.Errorf("unexpected segment %d", req.Segment)
+				mu.Unlock()
+				http.Error(w, "unexpected segment", http.StatusInternalServerError)
+				return
+			}
+
+			mu.Lock()
+			held++
+			if held > maxHeld {
+				maxHeld = held
+			}
+			requested = append(requested, req.Segment)
+			mu.Unlock()
+
+			arrived <- req.Segment
+
+			select {
+			case <-ch:
+			case <-r.Context().Done():
+				mu.Lock()
+				held--
+				mu.Unlock()
+				return
+			}
+
+			mu.Lock()
+			held--
+			mu.Unlock()
+
+			start := int(req.Segment) * segmentPages * fix.pageSize
+			end := min(start+segmentPages*fix.pageSize, len(fix.copyBytes))
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(fix.copyBytes[start:end])
+		})
+	})
+	t.Cleanup(func() {
+		for _, seg := range absent {
+			unlock(seg)
+		}
+	})
+
+	sidecar := append(append([]byte(nil), fix.sidecarBefore...), make([]byte, 8)...)
+	require.NoError(t, os.WriteFile(fix.path+"-segments", sidecar, 0o600))
+
+	_, r, err := fix.db.SnapshotReader(ctx)
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+
+	var ltxBuf bytes.Buffer
+	copyDone := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(&ltxBuf, r)
+		copyDone <- err
+	}()
+
+	waitArrived := func(n int) []uint32 {
+		t.Helper()
+		got := make([]uint32, 0, n)
+		for range n {
+			select {
+			case seg := <-arrived:
+				got = append(got, seg)
+			case err := <-copyDone:
+				t.Fatalf("snapshot ended early: %v", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for /pages request")
+			}
+		}
+		return got
+	}
+
+	require.ElementsMatch(t, []uint32{1, 2, 4, 5}, waitArrived(segmentPagesInFlight))
+	select {
+	case seg := <-arrived:
+		t.Fatalf("unexpected fifth in-flight segment %d", seg)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	unlock(4)
+	select {
+	case seg := <-arrived:
+		t.Fatalf("unexpected segment %d while earlier segment 1 is still blocked", seg)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	unlock(1)
+	require.Equal(t, []uint32{6}, waitArrived(1))
+
+	unlock(2)
+	require.ElementsMatch(t, []uint32{7, 8}, waitArrived(2))
+
+	unlock(5)
+	require.Equal(t, []uint32{9}, waitArrived(1))
+
+	unlock(6)
+	unlock(7)
+	unlock(8)
+	unlock(9)
+
+	require.NoError(t, <-copyDone)
+	require.NoError(t, r.Close())
+	verifyLTXMatchesCopy(t, &ltxBuf, fix.copyBytes, fix.pageSize)
+
+	mu.Lock()
+	require.NoError(t, handlerErr)
+	require.Empty(t, badPath)
+	require.Equal(t, segmentPagesInFlight, maxHeld)
+	require.Zero(t, held)
+	require.ElementsMatch(t, absent, requested)
+	mu.Unlock()
+}
+
+func TestSnapshot_PagesFailureStopsAndDrainsInFlight(t *testing.T) {
+	ctx := t.Context()
+	absent := []uint32{1, 2, 4, 5, 6, 7, 8, 9}
+	triggerFail := make(chan struct{})
+	releaseBlocked := make(chan struct{})
+	var triggerOnce sync.Once
+	fireFailure := func() {
+		triggerOnce.Do(func() {
+			close(triggerFail)
+		})
+	}
+	var releaseOnce sync.Once
+	unblockAll := func() {
+		releaseOnce.Do(func() {
+			close(releaseBlocked)
+		})
+	}
+
+	var (
+		mu           sync.Mutex
+		requested    []uint32
+		handlerErr   error
+		failed       atomic.Bool
+		afterFailure atomic.Int32
+	)
+	blockedArrived := make(chan uint32, len(absent)+8)
+	exited := make(chan uint32, len(absent)+8)
+
+	fix := newLazySnapshotFixtureWithExtraRows(t, absent, true, 2200, func(fix *lazySnapshotFixture) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				mu.Lock()
+				handlerErr = err
+				mu.Unlock()
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var req faultReq
+			if err := json.Unmarshal(body, &req); err != nil {
+				mu.Lock()
+				handlerErr = err
+				mu.Unlock()
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if failed.Load() {
+				afterFailure.Add(1)
+			}
+			mu.Lock()
+			requested = append(requested, req.Segment)
+			mu.Unlock()
+
+			if req.Segment < 4 {
+				start := int(req.Segment) * segmentPages * fix.pageSize
+				end := min(start+segmentPages*fix.pageSize, len(fix.copyBytes))
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write(fix.copyBytes[start:end])
+				return
+			}
+
+			blockedArrived <- req.Segment
+
+			if req.Segment == 4 {
+				select {
+				case <-triggerFail:
+					failed.Store(true)
+					http.Error(w, "segment 4 unavailable", http.StatusServiceUnavailable)
+				case <-r.Context().Done():
+				}
+				return
+			}
+
+			select {
+			case <-r.Context().Done():
+				exited <- req.Segment
+			case <-releaseBlocked:
+			}
+		})
+	})
+	t.Cleanup(func() {
+		fireFailure()
+		unblockAll()
+	})
+
+	_, r, err := fix.db.SnapshotReader(ctx)
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+
+	copyDone := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, r)
+		copyDone <- err
+	}()
+
+	gotBlocked := make([]uint32, 0, segmentPagesInFlight)
+	for range segmentPagesInFlight {
+		select {
+		case seg := <-blockedArrived:
+			gotBlocked = append(gotBlocked, seg)
+		case err := <-copyDone:
+			t.Fatalf("snapshot ended early: %v", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for in-flight /pages requests")
+		}
+	}
+	require.ElementsMatch(t, []uint32{4, 5, 6, 7}, gotBlocked)
+
+	fireFailure()
+
+	var copyErr error
+	select {
+	case copyErr = <-copyDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for snapshot to fail")
+	}
+	require.Error(t, copyErr)
+	require.ErrorContains(t, copyErr, "segment 4")
+	require.ErrorContains(t, copyErr, "segment 4 unavailable")
+	require.NoError(t, r.Close())
+
+	gotCanceled := make([]uint32, 0, segmentPagesInFlight-1)
+	for range segmentPagesInFlight - 1 {
+		select {
+		case seg := <-exited:
+			gotCanceled = append(gotCanceled, seg)
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for in-flight /pages requests to drain")
+		}
+	}
+	require.ElementsMatch(t, []uint32{5, 6, 7}, gotCanceled)
+
+	select {
+	case seg := <-blockedArrived:
+		t.Fatalf("unexpected /pages request for segment %d after failure", seg)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	mu.Lock()
+	require.NoError(t, handlerErr)
+	require.ElementsMatch(t, []uint32{1, 2, 4, 5, 6, 7}, requested)
+	mu.Unlock()
+	require.Zero(t, afterFailure.Load())
+}
+
 type faultReq struct {
 	Lane    string `json:"lane"`
 	Segment uint32 `json:"segment"`
@@ -497,7 +802,7 @@ func (rec *recordedFaults) assertPagesOnly(t *testing.T, want []uint32) {
 	require.Empty(t, rec.badPath)
 	require.Empty(t, rec.badLane)
 	require.Empty(t, rec.faults)
-	require.Equal(t, want, rec.pages)
+	require.ElementsMatch(t, want, rec.pages)
 }
 
 type lazySnapshotFixture struct {
@@ -512,6 +817,11 @@ type lazySnapshotFixture struct {
 }
 
 func newLazySnapshotFixture(t *testing.T, absent []uint32, passiveCheckpoint bool, buildHandler func(*lazySnapshotFixture) http.Handler) *lazySnapshotFixture {
+	t.Helper()
+	return newLazySnapshotFixtureWithExtraRows(t, absent, passiveCheckpoint, 300, buildHandler)
+}
+
+func newLazySnapshotFixtureWithExtraRows(t *testing.T, absent []uint32, passiveCheckpoint bool, extraRows int, buildHandler func(*lazySnapshotFixture) http.Handler) *lazySnapshotFixture {
 	t.Helper()
 	const pageSize = 4096
 	ctx := t.Context()
@@ -555,7 +865,7 @@ func newLazySnapshotFixture(t *testing.T, absent []uint32, passiveCheckpoint boo
 	_, err = sqldb.ExecContext(ctx, `INSERT INTO marker (id, v) VALUES (1, 1)`)
 	require.NoError(t, err)
 
-	insertRows(801, 300)
+	insertRows(801, extraRows)
 
 	newDB := func(faultSocket string) *DB {
 		db := NewDB(path)

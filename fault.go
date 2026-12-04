@@ -11,24 +11,37 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 )
 
 const (
-	segmentPages   = 256
-	segmentPresent = 1
+	segmentPages         = 256
+	segmentPresent       = 1
+	segmentPagesInFlight = 4
 )
 
+type segmentFetch struct {
+	segment uint32
+	done    chan struct{}
+	pages   []byte
+	present bool
+}
+
 type segmentFaults struct {
-	lane            string
-	pageSize        int
-	segments        *os.File
-	client          *http.Client
-	present         uint32
-	checked         bool
-	buf             []byte
-	pages           []byte
-	streamedSegment uint32
-	streamed        bool
+	lane        string
+	pageSize    int
+	segments    *os.File
+	client      *http.Client
+	present     uint32
+	checked     bool
+	streamCtx   context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	errMu       sync.Mutex
+	streamErr   error
+	window      []*segmentFetch
+	lastSegment uint32
+	nextSegment uint32
 }
 
 func (db *DB) segmentFaults() (*segmentFaults, error) {
@@ -47,6 +60,7 @@ func (db *DB) segmentFaults() (*segmentFaults, error) {
 		pageSize: db.pageSize,
 		segments: segments,
 		client: &http.Client{Transport: &http.Transport{
+			MaxIdleConnsPerHost: segmentPagesInFlight,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 			},
@@ -54,16 +68,31 @@ func (db *DB) segmentFaults() (*segmentFaults, error) {
 	}, nil
 }
 
-func (f *segmentFaults) close() {
-	if f != nil {
-		f.client.CloseIdleConnections()
-		_ = f.segments.Close()
+func (f *segmentFaults) prefetch(commit uint32) {
+	if f == nil || commit == 0 {
+		return
 	}
+	f.lastSegment = (commit - 1) / segmentPages
+}
+
+func (f *segmentFaults) close() {
+	if f == nil {
+		return
+	}
+	if f.cancel != nil {
+		f.cancel()
+	}
+	f.wg.Wait()
+	f.client.CloseIdleConnections()
+	_ = f.segments.Close()
 }
 
 func (f *segmentFaults) ensure(ctx context.Context, pgno uint32) error {
 	if f == nil {
 		return nil
+	}
+	if err := f.failed(); err != nil {
+		return err
 	}
 	segment := (pgno - 1) / segmentPages
 	if f.checked && f.present == segment {
@@ -91,34 +120,131 @@ func (f *segmentFaults) page(ctx context.Context, pgno uint32) ([]byte, error) {
 	if f == nil {
 		return nil, nil
 	}
+	if err := f.failed(); err != nil {
+		return nil, err
+	}
 	segment := (pgno - 1) / segmentPages
+	if err := f.dropBefore(ctx, segment); err != nil {
+		return nil, err
+	}
+	if err := f.fill(ctx, segment); err != nil {
+		return nil, err
+	}
 	if f.checked && f.present == segment {
 		return nil, nil
 	}
-	if !f.streamed || f.streamedSegment != segment {
-		present, err := f.landed(segment)
-		if err != nil {
+	if len(f.window) == 0 || f.window[0].segment != segment {
+		f.present, f.checked = segment, true
+		return nil, nil
+	}
+	fetch := f.window[0]
+	select {
+	case <-fetch.done:
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+	if err := f.failed(); err != nil {
+		return nil, err
+	}
+	if fetch.present {
+		f.present, f.checked = segment, true
+		if err := f.dropBefore(ctx, segment+1); err != nil {
 			return nil, err
 		}
-		if present {
-			f.present, f.checked = segment, true
-			return nil, nil
-		}
-		streamed, err := f.fetchPages(ctx, segment)
-		if err != nil {
+		if err := f.fill(ctx, segment+1); err != nil {
 			return nil, err
 		}
-		if !streamed {
-			return nil, nil
-		}
+		return nil, nil
 	}
 	index := (pgno - 1) % segmentPages
 	start := int(index) * f.pageSize
 	end := start + f.pageSize
-	if end > len(f.pages) {
-		return nil, fmt.Errorf("pages segment %d: got %d bytes, needed %d", segment, len(f.pages), end)
+	if end > len(fetch.pages) {
+		return nil, fmt.Errorf("pages segment %d: got %d bytes, needed %d", segment, len(fetch.pages), end)
 	}
-	return f.pages[start:end], nil
+	return fetch.pages[start:end], nil
+}
+
+func (f *segmentFaults) dropBefore(ctx context.Context, segment uint32) error {
+	n := 0
+	for n < len(f.window) && f.window[n].segment < segment {
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	for _, fetch := range f.window[:n] {
+		select {
+		case <-fetch.done:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+		if err := f.failed(); err != nil {
+			return err
+		}
+	}
+	remaining := copy(f.window, f.window[n:])
+	clear(f.window[remaining:])
+	f.window = f.window[:remaining]
+	return nil
+}
+
+func (f *segmentFaults) fill(ctx context.Context, from uint32) error {
+	if f.nextSegment < from {
+		f.nextSegment = from
+	}
+	for len(f.window) < segmentPagesInFlight && f.nextSegment <= f.lastSegment {
+		if err := f.failed(); err != nil {
+			return err
+		}
+		segment := f.nextSegment
+		f.nextSegment++
+		present, err := f.landed(segment)
+		if err != nil {
+			return err
+		}
+		if !present {
+			f.launch(ctx, segment)
+		}
+	}
+	return nil
+}
+
+func (f *segmentFaults) launch(ctx context.Context, segment uint32) {
+	if f.streamCtx == nil {
+		f.streamCtx, f.cancel = context.WithCancel(ctx)
+	}
+	fetch := &segmentFetch{
+		segment: segment,
+		done:    make(chan struct{}),
+	}
+	f.window = append(f.window, fetch)
+	f.wg.Add(1)
+	go func() {
+		defer f.wg.Done()
+		defer close(fetch.done)
+		pages, present, err := f.fetchPages(f.streamCtx, segment)
+		fetch.pages, fetch.present = pages, present
+		if err != nil {
+			f.recordErr(err)
+		}
+	}()
+}
+
+func (f *segmentFaults) failed() error {
+	f.errMu.Lock()
+	err := f.streamErr
+	f.errMu.Unlock()
+	return err
+}
+
+func (f *segmentFaults) recordErr(err error) {
+	f.errMu.Lock()
+	if f.streamErr == nil {
+		f.streamErr = err
+	}
+	f.errMu.Unlock()
+	f.cancel()
 }
 
 func (f *segmentFaults) landed(segment uint32) (bool, error) {
@@ -166,43 +292,26 @@ func (f *segmentFaults) fault(ctx context.Context, segment uint32) error {
 	if resp.StatusCode != http.StatusOK {
 		return segmentResponseError("fault", segment, resp)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
 }
 
-func (f *segmentFaults) fetchPages(ctx context.Context, segment uint32) (bool, error) {
+func (f *segmentFaults) fetchPages(ctx context.Context, segment uint32) ([]byte, bool, error) {
 	resp, err := f.post(ctx, "pages", segment)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
-		f.streamed = false
-		if f.buf == nil {
-			f.buf = make([]byte, segmentPages*f.pageSize)
+		buf := make([]byte, segmentPages*f.pageSize)
+		n, err := io.ReadFull(resp.Body, buf)
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, false, fmt.Errorf("pages segment %d: %w", segment, err)
 		}
-		n := 0
-		for n < len(f.buf) {
-			k, err := resp.Body.Read(f.buf[n:])
-			n += k
-			if errors.Is(err, io.EOF) {
-				f.pages, f.streamedSegment, f.streamed = f.buf[:n], segment, true
-				return true, nil
-			}
-			if err != nil {
-				return false, fmt.Errorf("pages segment %d: %w", segment, err)
-			}
-		}
-		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-			return false, fmt.Errorf("pages segment %d: %w", segment, err)
-		}
-		f.pages, f.streamedSegment, f.streamed = f.buf[:n], segment, true
-		return true, nil
+		return buf[:n], false, nil
 	case http.StatusNoContent:
-		f.present, f.checked = segment, true
-		return false, nil
+		return nil, true, nil
 	default:
-		return false, segmentResponseError("pages", segment, resp)
+		return nil, false, segmentResponseError("pages", segment, resp)
 	}
 }

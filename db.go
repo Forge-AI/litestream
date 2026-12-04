@@ -3062,6 +3062,7 @@ func (db *DB) writeLTXFromDB(ctx context.Context, enc ltxPageEncoder, walFile *o
 		return err
 	}
 	defer faults.close()
+	faults.prefetch(commit)
 
 	for pgno := uint32(1); pgno <= commit; pgno++ {
 		if pgno == lockPgno {
