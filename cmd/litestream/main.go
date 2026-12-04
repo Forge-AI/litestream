@@ -288,6 +288,10 @@ type Config struct {
 	// Litestream reads the database file raw.
 	FaultSocket string `yaml:"fault-socket"`
 
+	// Refuse a full snapshot whose staged LTX file would leave under a
+	// quarter of the database's disk free.
+	FullSnapshotKeepsAQuarterFree bool `yaml:"full-snapshot-keeps-a-quarter-free"`
+
 	// Retention configuration
 	Retention RetentionConfig `yaml:"retention"`
 

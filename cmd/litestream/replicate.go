@@ -364,6 +364,9 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 	if c.Config.FaultSocket != "" {
 		c.Store.SetFaultSocket(c.Config.FaultSocket)
 	}
+	if c.Config.FullSnapshotKeepsAQuarterFree {
+		c.Store.SetFullSnapshotKeepsAQuarterFree(true)
+	}
 	if c.Config.Retention.Enabled != nil && !*c.Config.Retention.Enabled {
 		c.Store.SetRetentionEnabled(false)
 	}
