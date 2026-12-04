@@ -178,6 +178,11 @@ type DB struct {
 	// checkpointed. Empty disables faulting.
 	FaultSocket string
 
+	// If true, a full snapshot refuses to stage its LTX file, returning
+	// ErrDiskFull, when the database's size would leave under a quarter of
+	// the disk free.
+	FullSnapshotKeepsAQuarterFree bool
+
 	// Frequency at which to perform db sync.
 	MonitorInterval time.Duration
 
@@ -2847,6 +2852,16 @@ func (db *DB) syncSpan(ctx context.Context, checkpointing bool, exec *syncExecut
 	}
 
 	tmpFilename := filename + ".tmp"
+	if info.snapshotting && db.FullSnapshotKeepsAQuarterFree {
+		free, size, err := diskSpace(filepath.Dir(db.path))
+		if err != nil {
+			return result, span, fmt.Errorf("read the free space a full snapshot stages into: %w", err)
+		}
+		need := uint64(commit) * uint64(db.pageSize)
+		if free < need+size/4 {
+			return result, span, NewLTXError("stage-room", tmpFilename, 0, uint64(txID), uint64(txID), fmt.Errorf("%w: a full snapshot stages up to %d bytes, and %d of %d bytes free would leave under a quarter of the disk", ErrDiskFull, need, free, size))
+		}
+	}
 	if err := internal.MkdirAll(filepath.Dir(tmpFilename), db.dirInfo); err != nil {
 		if isDiskFullError(err) {
 			return result, span, NewLTXError("stage-mkdir", tmpFilename, 0, uint64(txID), uint64(txID), fmt.Errorf("%w: %w", ErrDiskFull, err))
@@ -4267,6 +4282,8 @@ func NewRestoreOptions() RestoreOptions {
 		FollowInterval: DefaultFollowInterval,
 	}
 }
+
+var diskSpace = internal.DiskSpace
 
 // Database metrics.
 var (
