@@ -672,6 +672,7 @@ type RegisterDatabaseRequest struct {
 	SyncIntervalMS       int64  `json:"sync_interval_ms,omitempty"`
 	CheckpointIntervalMS int64  `json:"checkpoint_interval_ms,omitempty"`
 	TruncatePageN        int    `json:"truncate_page_n,omitempty"`
+	JournalSizeLimit     *int64 `json:"journal_size_limit,omitempty"`
 }
 
 // RegisterDrivenRequest is the request body for the /register-driven endpoint.
@@ -679,15 +680,16 @@ type RegisterDatabaseRequest struct {
 // only when /sync wakes it, and its registration replaces a stopped one.
 // Retention, when set, is the database's own and only narrows the store's.
 type RegisterDrivenRequest struct {
-	Path          string `json:"path"`
-	ReplicaURL    string `json:"replica_url"`
-	Head          string `json:"head,omitempty"`
-	HandoverTXID  uint64 `json:"handover_txid,omitempty"`
-	HandoverWAL   WALEnd `json:"handover_wal"`
-	BaseTXID      uint64 `json:"base_txid,omitempty"`
-	Retention     *bool  `json:"retention,omitempty"`
-	AutoRecover   bool   `json:"auto_recover,omitempty"`
-	TruncatePageN int    `json:"truncate_page_n,omitempty"`
+	Path             string `json:"path"`
+	ReplicaURL       string `json:"replica_url"`
+	Head             string `json:"head,omitempty"`
+	HandoverTXID     uint64 `json:"handover_txid,omitempty"`
+	HandoverWAL      WALEnd `json:"handover_wal"`
+	BaseTXID         uint64 `json:"base_txid,omitempty"`
+	Retention        *bool  `json:"retention,omitempty"`
+	AutoRecover      bool   `json:"auto_recover,omitempty"`
+	TruncatePageN    int    `json:"truncate_page_n,omitempty"`
+	JournalSizeLimit *int64 `json:"journal_size_limit,omitempty"`
 }
 
 // RegisterDatabaseResponse is the response body for the /register endpoint.
@@ -753,6 +755,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	db := NewDB(expandedPath)
 	if req.TruncatePageN != 0 {
 		db.TruncatePageN = req.TruncatePageN
+	}
+	if req.JournalSizeLimit != nil {
+		db.JournalSizeLimit = *req.JournalSizeLimit
 	}
 	db.BaseTXID = ltx.TXID(req.BaseTXID)
 	if req.HandoverTXID != 0 {
@@ -851,6 +856,9 @@ func (s *Server) handleRegisterDriven(w http.ResponseWriter, r *http.Request) {
 	db := NewDB(expandedPath)
 	if req.TruncatePageN != 0 {
 		db.TruncatePageN = req.TruncatePageN
+	}
+	if req.JournalSizeLimit != nil {
+		db.JournalSizeLimit = *req.JournalSizeLimit
 	}
 	db.SyncDriven = true
 	db.BaseTXID = ltx.TXID(req.BaseTXID)

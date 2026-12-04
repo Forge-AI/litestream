@@ -14,7 +14,7 @@ Record WAL size, database page size, timestamps, and local and replicated TXIDs.
 
 - Trace `DB.monitor`, `DB.Sync`, and WAL verification in `db.go`. Inspect commit boundaries, WAL end offsets, salts, and checksum handling in `wal_reader.go`. The monitor interval defaults to one second. Check whether a sync error triggered retries or backoff.
 - Check `DB.Notify` and `applySyncExecutor` for local sync notification. The channel closes on a successful capture and is replaced. Follow `Replica.monitor` for the separate upload and retry loop.
-- Trace `checkpointIfNeeded` and `checkpointWithExecutor` before changing checkpoint behavior. The regular page threshold is 1,000 and the truncate threshold is 121,359 by default. Check the time trigger, whether a passive checkpoint made progress, and which readers or writers remain active. Use the `min-checkpoint-page-count` and `truncate-page-n` database config keys.
+- Trace `checkpointIfNeeded` and `checkpointWithExecutor` before changing checkpoint behavior. The regular page threshold is 1,000 and the truncate threshold is 121,359 by default. Check the time trigger, whether a passive checkpoint made progress, and which readers or writers remain active. Use the `min-checkpoint-page-count` and `truncate-page-n` database config keys. `journal-size-limit` sets the size SQLite cuts the WAL file back to at the first commit after a restart; without it the file keeps its largest size.
 - On a test copy, inspect `PRAGMA journal_mode`, `page_size`, and `wal_autocheckpoint`. `PRAGMA wal_checkpoint` and `PRAGMA wal_checkpoint(PASSIVE)` can perform checkpoint work. SQLite describes each mode in its [PRAGMA reference](https://sqlite.org/pragma.html#pragma_wal_checkpoint).
 
 ```bash

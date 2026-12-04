@@ -160,6 +160,12 @@ type DB struct {
 	// page size). Set to 0 to retain the default emergency threshold.
 	TruncatePageN int
 
+	// Size, in bytes, that SQLite cuts the WAL file back to at the first
+	// commit after a checkpoint restarts it, set as PRAGMA journal_size_limit
+	// on every connection the database opens. A negative value keeps the file
+	// at its largest size. Default: -1.
+	JournalSizeLimit int64
+
 	// If true, the database runs no loop of its own: it syncs only when its
 	// caller calls Sync, and checkpoints PASSIVE once a sync that copied new
 	// frames leaves MinCheckpointPageN pages in the WAL, never on an interval.
@@ -459,6 +465,7 @@ func NewDB(path string) *DB {
 
 		MinCheckpointPageN:   DefaultMinCheckpointPageN,
 		TruncatePageN:        DefaultTruncatePageN,
+		JournalSizeLimit:     -1,
 		CheckpointInterval:   DefaultCheckpointInterval,
 		MonitorInterval:      DefaultMonitorInterval,
 		MaxSyncWALBytes:      DefaultMaxSyncWALBytes,
@@ -1321,8 +1328,8 @@ func (db *DB) init(ctx context.Context) (err error) {
 	}
 	db.dirInfo = fi
 
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(%d)&_pragma=wal_autocheckpoint(0)",
-		db.path, db.BusyTimeout.Milliseconds())
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(%d)&_pragma=wal_autocheckpoint(0)&_pragma=journal_size_limit(%d)",
+		db.path, db.BusyTimeout.Milliseconds(), db.JournalSizeLimit)
 
 	db.setSyncDiagPhase(diagPhaseInitSQLite)
 	if db.db, err = sql.Open("sqlite", dsn); err != nil {

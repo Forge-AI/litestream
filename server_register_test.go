@@ -30,7 +30,7 @@ func TestServer_RegisterTakesTheDatabasesIntervals(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := NewServer(NewStore(nil, CompactionLevels{{Level: 0}}))
-	body := fmt.Sprintf(`{"path": %q, "replica_url": %q, "monitor_interval_ms": 5000, "sync_interval_ms": 500, "checkpoint_interval_ms": 7000}`,
+	body := fmt.Sprintf(`{"path": %q, "replica_url": %q, "monitor_interval_ms": 5000, "sync_interval_ms": 500, "checkpoint_interval_ms": 7000, "journal_size_limit": 65536}`,
 		dbPath, "file://"+filepath.Join(dir, "replica"))
 	rec := httptest.NewRecorder()
 	server.handleRegister(rec, httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(body)))
@@ -47,6 +47,9 @@ func TestServer_RegisterTakesTheDatabasesIntervals(t *testing.T) {
 	}
 	if db.CheckpointInterval != 7*time.Second {
 		t.Fatalf("checkpoint interval=%s, want the registered 7s", db.CheckpointInterval)
+	}
+	if db.JournalSizeLimit != 65536 {
+		t.Fatalf("journal size limit=%d, want the registered 65536", db.JournalSizeLimit)
 	}
 }
 
@@ -122,7 +125,7 @@ func TestServer_ARegisterAfterAStopTakesTheReplicaAndRetentionItNames(t *testing
 		t.Fatal(err)
 	}
 	moved := filepath.Join(dir, "moved")
-	body := fmt.Sprintf(`{"path": %q, "replica_url": %q, "retention": false}`, path, "file://"+moved)
+	body := fmt.Sprintf(`{"path": %q, "replica_url": %q, "retention": false, "journal_size_limit": 0}`, path, "file://"+moved)
 	rec := httptest.NewRecorder()
 	server.handleRegisterDriven(rec, httptest.NewRequest(http.MethodPost, "/register-driven", strings.NewReader(body)))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"registered"`) {
@@ -132,6 +135,9 @@ func TestServer_ARegisterAfterAStopTakesTheReplicaAndRetentionItNames(t *testing
 	t.Cleanup(func() { _ = db.Close(context.Background()) })
 	if db.RetentionEnabled {
 		t.Fatal("the database took the store's retention over the false it registered with")
+	}
+	if db.JournalSizeLimit != 0 {
+		t.Fatalf("journal size limit=%d, want the registered 0", db.JournalSizeLimit)
 	}
 	app, err := sql.Open("sqlite", path)
 	if err != nil {

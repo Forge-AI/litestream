@@ -796,6 +796,7 @@ type DBConfig struct {
 	BusyTimeout        *time.Duration `yaml:"busy-timeout"`
 	MinCheckpointPageN *int           `yaml:"min-checkpoint-page-count"`
 	TruncatePageN      *int           `yaml:"truncate-page-n"`
+	JournalSizeLimit   *int64         `yaml:"journal-size-limit"`
 	MaxSyncWALBytes    *int64         `yaml:"max-sync-wal-bytes"`
 	SyncDriven         bool           `yaml:"sync-driven"`
 	Retention          *bool          `yaml:"retention"`
@@ -845,6 +846,9 @@ func NewDBFromConfig(dbc *DBConfig) (*litestream.DB, error) {
 	}
 	if dbc.TruncatePageN != nil {
 		db.TruncatePageN = *dbc.TruncatePageN
+	}
+	if dbc.JournalSizeLimit != nil {
+		db.JournalSizeLimit = *dbc.JournalSizeLimit
 	}
 	if dbc.MaxSyncWALBytes != nil {
 		db.MaxSyncWALBytes = *dbc.MaxSyncWALBytes

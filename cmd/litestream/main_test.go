@@ -2169,6 +2169,34 @@ dbs:
 		}
 	})
 
+	t.Run("JournalSizeLimit", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "litestream.yml")
+		if err := os.WriteFile(filename, []byte(`
+dbs:
+  - path: /tmp/test.db
+    journal-size-limit: 4194304
+    replica:
+      url: file:///tmp/replica
+`[1:]), 0666); err != nil {
+			t.Fatal(err)
+		}
+
+		config, err := main.ReadConfigFile(filename, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(config.DBs) != 1 {
+			t.Fatal("expected one database config")
+		}
+		db, err := main.NewDBFromConfig(config.DBs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := db.JournalSizeLimit, int64(4194304); got != want {
+			t.Errorf("db.JournalSizeLimit = %d, want %d", got, want)
+		}
+	})
+
 	t.Run("BothCheckpointFields", func(t *testing.T) {
 		filename := filepath.Join(t.TempDir(), "litestream.yml")
 		if err := os.WriteFile(filename, []byte(`
