@@ -812,6 +812,84 @@ func (db *DB) deleteLocalLTXFile(level int, minTXID, maxTXID ltx.TXID) error {
 	return nil
 }
 
+func (db *DB) coveredLocalL0TXID(produced ltx.TXID) ltx.TXID {
+	covered := max(produced, db.BaseTXID)
+	db.maxLTXFileInfos.Lock()
+	if info := db.maxLTXFileInfos.m[1]; info != nil {
+		covered = max(covered, info.MaxTXID)
+	}
+	if info := db.maxLTXFileInfos.m[SnapshotLevel]; info != nil {
+		covered = max(covered, info.MaxTXID)
+	}
+	db.maxLTXFileInfos.Unlock()
+	return covered
+}
+
+func (db *DB) releaseCoveredLocalL0(produced ltx.TXID) {
+	uploaded := db.Replica.Pos().TXID
+	if uploaded == 0 {
+		return
+	}
+	covering := min(uploaded, db.coveredLocalL0TXID(produced))
+	if covering == 0 {
+		return
+	}
+	db.deleteCoveredLocalL0(0, covering)
+}
+
+func (db *DB) deleteCoveredLocalL0(minTXID, coveringTXID ltx.TXID) {
+	if !db.execSem.TryAcquire(1) {
+		return
+	}
+	defer db.execSem.Release(1)
+
+	ents, err := os.ReadDir(db.LTXLevelDir(0))
+	if os.IsNotExist(err) {
+		return
+	} else if err != nil {
+		db.Logger.Error("failed to list covered local l0 files", "error", err)
+		return
+	}
+
+	type localL0 struct {
+		ent os.DirEntry
+		min ltx.TXID
+		max ltx.TXID
+	}
+	var files []localL0
+	var newestMin, newestMax ltx.TXID
+	for _, ent := range ents {
+		lo, hi, err := ltx.ParseFilename(ent.Name())
+		if err != nil {
+			continue
+		}
+		files = append(files, localL0{ent: ent, min: lo, max: hi})
+		if hi > newestMax {
+			newestMin, newestMax = lo, hi
+		}
+	}
+	var deleted int
+	var freed int64
+	for _, f := range files {
+		if f.min < minTXID || f.max > coveringTXID || f.max >= newestMin {
+			continue
+		}
+		var size int64
+		if fi, err := f.ent.Info(); err == nil {
+			size = fi.Size()
+		}
+		if err := db.deleteLocalLTXFile(0, f.min, f.max); err != nil {
+			db.Logger.Error("failed to remove covered local l0 file", "minTXID", f.min, "maxTXID", f.max, "error", err)
+			continue
+		}
+		deleted++
+		freed += size
+	}
+	if deleted > 0 {
+		db.Logger.Info("released local l0 files", "deleted_count", deleted, "bytes", freed, "covering_txid", uint64(coveringTXID))
+	}
+}
+
 // MaxLTX returns the last LTX file written to level 0 past BaseTXID, or a
 // minTXID of 0 and BaseTXID itself when level 0 holds none.
 func (db *DB) MaxLTX() (minTXID, maxTXID ltx.TXID, err error) {
@@ -3781,6 +3859,7 @@ func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) 
 
 	// If this is L1, clean up L0 files using the time-based retention policy.
 	if dstLevel == 1 {
+		db.releaseCoveredLocalL0(info.MaxTXID)
 		if err := db.EnforceL0RetentionByTime(ctx); err != nil {
 			// Don't log context cancellation errors during shutdown
 			if !isShutdownError(ctx, err) {
@@ -3815,6 +3894,8 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 	db.maxLTXFileInfos.Lock()
 	db.maxLTXFileInfos.m[SnapshotLevel] = info
 	db.maxLTXFileInfos.Unlock()
+
+	db.releaseCoveredLocalL0(info.MaxTXID)
 
 	if err := db.nameCompacted(info); err != nil {
 		return info, err

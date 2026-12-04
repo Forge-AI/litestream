@@ -1370,21 +1370,24 @@ func TestDB_EnforceL0RetentionByTime(t *testing.T) {
 		t.Fatalf("expected at least two L0 files, got %d", len(l0Files))
 	}
 
-	checkExists := func(expectMissing bool) {
+	checkExists := func(expectRemoteMissing bool) {
 		for idx, info := range l0Files {
 			remotePath := client.LTXFilePath(0, info.MinTXID, info.MaxTXID)
 			localPath := db.LTXPath(0, info.MinTXID, info.MaxTXID)
 			_, remoteErr := os.Stat(remotePath)
 			_, localErr := os.Stat(localPath)
-			if expectMissing && idx < len(l0Files)-1 {
-				if !os.IsNotExist(remoteErr) {
-					t.Fatalf("expected remote file removed: %s", remotePath)
-				}
+			if idx < len(l0Files)-1 {
 				if !os.IsNotExist(localErr) {
-					t.Fatalf("expected local file removed: %s", localPath)
+					t.Fatalf("expected covered local file removed: %s", localPath)
 				}
-			}
-			if !expectMissing || idx == len(l0Files)-1 {
+				if expectRemoteMissing {
+					if !os.IsNotExist(remoteErr) {
+						t.Fatalf("expected remote file removed: %s", remotePath)
+					}
+				} else if remoteErr != nil {
+					t.Fatalf("expected remote file to exist: %s (%v)", remotePath, remoteErr)
+				}
+			} else {
 				if remoteErr != nil {
 					t.Fatalf("expected remote file to exist: %s (%v)", remotePath, remoteErr)
 				}
@@ -1395,22 +1398,22 @@ func TestDB_EnforceL0RetentionByTime(t *testing.T) {
 		}
 	}
 
-	// Files should still exist immediately after compaction since they are new.
 	if err := db.EnforceL0RetentionByTime(ctx); err != nil {
 		t.Fatalf("enforce recent retention: %v", err)
 	}
 	checkExists(false)
 
-	// Age the files so they exceed the retention threshold.
 	oldTime := time.Now().Add(-1 * time.Hour)
-	for _, info := range l0Files {
+	for idx, info := range l0Files {
 		remotePath := client.LTXFilePath(0, info.MinTXID, info.MaxTXID)
 		if err := os.Chtimes(remotePath, oldTime, oldTime); err != nil {
 			t.Fatalf("chtimes remote: %v", err)
 		}
-		localPath := db.LTXPath(0, info.MinTXID, info.MaxTXID)
-		if err := os.Chtimes(localPath, oldTime, oldTime); err != nil {
-			t.Fatalf("chtimes local: %v", err)
+		if idx == len(l0Files)-1 {
+			localPath := db.LTXPath(0, info.MinTXID, info.MaxTXID)
+			if err := os.Chtimes(localPath, oldTime, oldTime); err != nil {
+				t.Fatalf("chtimes local: %v", err)
+			}
 		}
 	}
 
