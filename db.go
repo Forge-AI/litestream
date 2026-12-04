@@ -3076,12 +3076,12 @@ func (db *DB) writeLTXFromDB(ctx context.Context, enc ltxPageEncoder, walFile *o
 			return context.Cause(ctx)
 		default:
 		}
-		if err := faults.ensure(ctx, pgno); err != nil {
-			return err
-		}
 
 		// If page exists in the WAL, read from there.
 		if offset, ok := pageMap[pgno]; ok {
+			if err := faults.ensure(ctx, pgno); err != nil {
+				return err
+			}
 			db.Logger.Log(ctx, internal.LevelTrace, "encode page from wal", "txid", enc.Header().MinTXID, "offset", offset, "pgno", pgno, "type", "db+wal")
 
 			if n, err := walFile.ReadAt(data, offset+WALFrameHeaderSize); err != nil {
@@ -3099,11 +3099,17 @@ func (db *DB) writeLTXFromDB(ctx context.Context, enc ltxPageEncoder, walFile *o
 		offset := int64(pgno-1) * int64(db.pageSize)
 		db.Logger.Log(ctx, internal.LevelTrace, "encode page from database", "offset", offset, "pgno", pgno)
 
-		// Otherwise read directly from the database file.
-		if _, err := db.f.ReadAt(data, offset); err != nil {
-			return fmt.Errorf("read database page %d: %w", pgno, err)
+		page, err := faults.page(ctx, pgno)
+		if err != nil {
+			return err
 		}
-		if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, data); err != nil {
+		if page == nil {
+			if _, err := db.f.ReadAt(data, offset); err != nil {
+				return fmt.Errorf("read database page %d: %w", pgno, err)
+			}
+			page = data
+		}
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, page); err != nil {
 			return fmt.Errorf("encode ltx frame (pgno=%d): %w", pgno, err)
 		}
 	}
