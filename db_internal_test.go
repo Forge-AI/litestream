@@ -4188,6 +4188,63 @@ func TestDB_CloseWithCanceledContextStillCleansUp(t *testing.T) {
 	}
 }
 
+func TestDB_CloseKeepsWALLength(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "db")
+
+	server, err := sql.Open("sqlite", path+"?_pragma=wal_autocheckpoint(0)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	if _, err := server.ExecContext(ctx, `PRAGMA journal_mode = wal; CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO t (id, body) SELECT i, randomblob(400) FROM n`); err != nil {
+		t.Fatal(err)
+	}
+
+	db := NewDB(path)
+	db.JournalSizeLimit = 4 << 20
+	db.MonitorInterval = 0
+	db.CheckpointInterval = 0
+	db.Replica = NewReplicaWithClient(db, &testReplicaClient{dir: t.TempDir()})
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := os.Stat(db.WALPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Size() <= WALHeaderSize {
+		t.Fatalf("wal size=%d before close, want frames past header", before.Size())
+	}
+
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := os.Stat(db.WALPath())
+	if err != nil {
+		t.Fatalf("wal missing after close: %v", err)
+	}
+	if after.Size() != before.Size() {
+		t.Fatalf("wal size=%d after close, want %d", after.Size(), before.Size())
+	}
+}
+
 // syncRestoreIntegrityConfig parameterizes runSyncRestoreIntegrity with the
 // pieces that differ between the sync/restore integrity test variants.
 type syncRestoreIntegrityConfig struct {

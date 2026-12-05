@@ -1209,7 +1209,7 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	db.mu.Unlock()
 
 	if sqlDB != nil {
-		if e := sqlDB.Close(); e != nil && err == nil {
+		if e := closeSQLDBKeepingWAL(context.WithoutCancel(ctx), sqlDB); e != nil && err == nil {
 			err = e
 		}
 	}
@@ -1371,19 +1371,48 @@ func (db *DB) setPersistWAL(ctx context.Context) error {
 	}
 	defer conn.Close()
 
-	return conn.Raw(func(driverConn interface{}) error {
+	return setConnPersistWAL(conn)
+}
+
+func setConnPersistWAL(conn *sql.Conn) error {
+	return conn.Raw(func(driverConn any) error {
 		fc, ok := driverConn.(sqlite.FileControl)
 		if !ok {
 			return fmt.Errorf("driver does not implement FileControl")
 		}
 
-		_, err := fc.FileControlPersistWAL("main", 1)
-		if err != nil {
+		if _, err := fc.FileControlPersistWAL("main", 1); err != nil {
 			return fmt.Errorf("FileControlPersistWAL: %w", err)
 		}
 
 		return nil
 	})
+}
+
+func closeSQLDBKeepingWAL(ctx context.Context, sqlDB *sql.DB) error {
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		_ = sqlDB.Close()
+		return fmt.Errorf("get connection: %w", err)
+	}
+
+	var closeErr error
+	if err := setConnPersistWAL(conn); err != nil {
+		closeErr = err
+	} else if _, err := conn.ExecContext(ctx, `PRAGMA journal_size_limit = -1;`); err != nil {
+		closeErr = fmt.Errorf("reset journal_size_limit: %w", err)
+	} else if _, err := conn.ExecContext(ctx, `PRAGMA main.journal_mode;`); err != nil {
+		closeErr = fmt.Errorf("open wal: %w", err)
+	}
+
+	sqlDB.SetMaxIdleConns(0)
+	if err := conn.Close(); err != nil && closeErr == nil {
+		closeErr = err
+	}
+	if err := sqlDB.Close(); err != nil && closeErr == nil {
+		closeErr = err
+	}
+	return closeErr
 }
 
 // init initializes the connection to the database.
