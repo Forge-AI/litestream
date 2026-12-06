@@ -22,11 +22,8 @@ func TestReplicaClient_CopyLTXFileCopiesInsideTheBucketInOneRequest(t *testing.T
 		if got := r.Header.Get("X-Amz-Copy-Source"); got != "test-bucket/replica/0000/0000000000000001-0000000000000001.ltx" {
 			t.Errorf("copy source %q, want the level-0 key", got)
 		}
-		if got := r.Header.Get("X-Amz-Metadata-Directive"); got != "REPLACE" {
-			t.Errorf("metadata directive %q, want REPLACE", got)
-		}
-		if got := r.Header.Get("X-Amz-Meta-Litestream-Timestamp"); got != created.Format(time.RFC3339Nano) {
-			t.Errorf("timestamp metadata %q, want %q", got, created.Format(time.RFC3339Nano))
+		if got := r.Header.Get("X-Amz-Metadata-Directive"); got != "" {
+			t.Errorf("metadata directive %q, want none, since non-AWS S3 stores answer it 501 and the source already carries its timestamp", got)
 		}
 		w.Header().Set("Content-Type", "application/xml")
 		_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><ETag>"e"</ETag><LastModified>2026-12-05T00:00:00.000Z</LastModified></CopyObjectResult>`)

@@ -929,8 +929,6 @@ func (c *ReplicaClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, leve
 			Bucket:                         put.Bucket,
 			Key:                            put.Key,
 			CopySource:                     aws.String(source),
-			Metadata:                       put.Metadata,
-			MetadataDirective:              types.MetadataDirectiveReplace,
 			StorageClass:                   put.StorageClass,
 			SSECustomerAlgorithm:           put.SSECustomerAlgorithm,
 			SSECustomerKey:                 put.SSECustomerKey,
