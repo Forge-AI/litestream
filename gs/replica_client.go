@@ -263,7 +263,7 @@ func (c *ReplicaClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, leve
 	copier.Metadata = map[string]string{MetadataKeyTimestamp: src.CreatedAt.Format(time.RFC3339Nano)}
 	attrs, err := copier.Run(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("gs: copy %s to level %d: %w", from.ObjectName(), level, err)
+		return nil, fmt.Errorf("gs: copy %s/%s to level %d: %w", from.BucketName(), from.ObjectName(), level, err)
 	}
 	internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "COPY").Inc()
 	return &ltx.FileInfo{Level: level, MinTXID: src.MinTXID, MaxTXID: src.MaxTXID, Size: attrs.Size, CreatedAt: src.CreatedAt}, nil

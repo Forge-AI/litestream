@@ -387,7 +387,7 @@ func (c *ReplicaClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, leve
 	}
 	token, err := c.sas(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("abs: sas for the copy source: %w", err)
+		return nil, fmt.Errorf("abs: sas for the copy source in %s: %w", c.Bucket, err)
 	}
 
 	container := c.client.ServiceClient().NewContainerClient(c.Bucket)
@@ -415,7 +415,7 @@ func (c *ReplicaClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, leve
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("abs: copy ltx file to %q: %w", key, err)
+		return nil, fmt.Errorf("abs: copy ltx file to %s/%s: %w", c.Bucket, key, err)
 	}
 	internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "COPY").Inc()
 	return &ltx.FileInfo{Level: level, MinTXID: src.MinTXID, MaxTXID: src.MaxTXID, Size: src.Size, CreatedAt: src.CreatedAt}, nil

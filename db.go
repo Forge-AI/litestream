@@ -3909,7 +3909,8 @@ func (db *DB) copyFirstFileAsSnapshot(ctx context.Context, client ReplicaClient,
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("copy the first file as the snapshot: %w", err)
+		db.Logger.Warn("first-sync copy failed; the background snapshot covers it", "replica", client.Type(), "txid", uint64(first.MaxTXID), "error", err.Error())
+		return nil
 	}
 	db.maxLTXFileInfos.Lock()
 	db.maxLTXFileInfos.m[SnapshotLevel] = info

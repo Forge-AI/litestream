@@ -441,6 +441,35 @@ func TestStore_ANewDatabaseThatUnregistersRightAfterItsFirstSyncHasASnapshotAndC
 	})
 }
 
+func TestStore_ANewDatabaseWhoseFirstSyncCopyFailsSyncsAndUploadsItsSnapshotInTheBackground(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		store := NewStore(nil, CompactionLevels{{Level: 0}, {Level: 1, Interval: time.Minute}})
+		if err := store.Open(ctx); err != nil {
+			t.Fatal(err)
+		}
+		db := registerCountedThrough(t, store, t.TempDir(), "db", func(c *countedClient) ReplicaClient { return copyFailingClient{c} })
+
+		time.Sleep(time.Second)
+		db.write(t, store, 0)
+		synctest.Wait()
+
+		if snaps := uploadedFiles(t, db, SnapshotLevel); len(snaps) != 1 || snaps[0].MinTXID != 1 || snaps[0].MaxTXID != 1 {
+			t.Fatalf("snapshots after a failed first-sync copy=%v, want one uploaded for txid 1", snaps)
+		}
+		if writes := db.client.snapshotWrites.Load(); writes != 1 {
+			t.Fatalf("snapshot uploads after a failed first-sync copy=%d, want 1", writes)
+		}
+
+		if err := db.app.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestStore_ADatabaseWithNoSnapshotAndAChainFromTheFirstTransactionCompacts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
@@ -798,6 +827,12 @@ func (c *countedClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, leve
 }
 
 type uploadingClient struct{ ReplicaClient }
+
+type copyFailingClient struct{ ReplicaClient }
+
+func (copyFailingClient) CopyLTXFile(context.Context, *ltx.FileInfo, int) (*ltx.FileInfo, error) {
+	return nil, errNetworkDown
+}
 
 type snapshotRefusingClient struct{ ReplicaClient }
 
