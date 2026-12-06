@@ -523,7 +523,7 @@ func (s *Store) payLevel(ctx context.Context, db *DB, lvl *CompactionLevel) (sti
 		return true
 	}
 	if lvl.Level != SnapshotLevel && db.BaseTXID == 0 {
-		if snapshotInfo, err := db.MaxLTXFileInfo(ctx, SnapshotLevel); err == nil && snapshotInfo.MaxTXID == 0 {
+		if snapshotInfo, err := db.MaxLTXFileInfo(ctx, SnapshotLevel); err == nil && snapshotInfo.MaxTXID == 0 && !chainStartsAtTheFirstTransaction(ctx, db) {
 			return true
 		}
 	}
@@ -557,6 +557,22 @@ func (s *Store) payLevel(ctx context.Context, db *DB, lvl *CompactionLevel) (sti
 		db.Logger.Warn("snapshot retention refused; the next snapshot retries it", "error", err)
 	default:
 		db.Logger.Error("retention enforcement failed; the next snapshot retries it", "error", err)
+	}
+	return false
+}
+
+func chainStartsAtTheFirstTransaction(ctx context.Context, db *DB) bool {
+	for _, level := range []int{1, 0} {
+		itr, err := db.Replica.Client.LTXFiles(ctx, level, 0, false)
+		if err != nil {
+			return false
+		}
+		found := itr.Next()
+		first := itr.Item()
+		_ = itr.Close()
+		if found {
+			return first.MinTXID == 1
+		}
 	}
 	return false
 }

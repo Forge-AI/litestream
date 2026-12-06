@@ -3899,6 +3899,27 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 	return info, db.writePageMap(ctx, db.Replica.Client, info, nil, true)
 }
 
+func (db *DB) copyFirstFileAsSnapshot(ctx context.Context, first *ltx.FileInfo) error {
+	copier, ok := db.Replica.Client.(LTXCopier)
+	if !ok {
+		return nil
+	}
+	info, err := copier.CopyLTXFile(ctx, first, SnapshotLevel)
+	if err != nil {
+		return fmt.Errorf("copy the first file as the snapshot: %w", err)
+	}
+	db.maxLTXFileInfos.Lock()
+	db.maxLTXFileInfos.m[SnapshotLevel] = info
+	db.maxLTXFileInfos.Unlock()
+	if err := db.nameCompacted(info); err != nil {
+		return err
+	}
+	if err := db.writePageMap(ctx, db.Replica.Client, info, nil, true); err != nil {
+		db.Logger.Warn("page map not written", "txid", uint64(info.MaxTXID), "error", err.Error())
+	}
+	return nil
+}
+
 func (db *DB) nameCompacted(info *ltx.FileInfo) error {
 	f, err := os.OpenFile(filepath.Join(db.MetaPath(), "compacted"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {

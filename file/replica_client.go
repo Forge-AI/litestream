@@ -265,6 +265,16 @@ func (c *ReplicaClient) DeleteHead(_ context.Context, key string) error {
 	return nil
 }
 
+// CopyLTXFile copies an LTX file to another level of the replica.
+func (c *ReplicaClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, level int) (*ltx.FileInfo, error) {
+	f, err := os.Open(c.LTXFilePath(src.Level, src.MinTXID, src.MaxTXID))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return c.WriteLTXFile(ctx, level, src.MinTXID, src.MaxTXID, f)
+}
+
 // WriteLTXFile writes an LTX file to the replica.
 // Extracts timestamp from LTX header and sets it as the file's ModTime to preserve original creation time.
 func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, rd io.Reader) (info *ltx.FileInfo, err error) {

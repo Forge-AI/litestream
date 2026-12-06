@@ -50,6 +50,12 @@ type ReplicaClient interface {
 	SetLogger(logger *slog.Logger)
 }
 
+// LTXCopier copies an LTX file to another level inside the bucket, so its
+// bytes never pass through the client.
+type LTXCopier interface {
+	CopyLTXFile(ctx context.Context, src *ltx.FileInfo, level int) (*ltx.FileInfo, error)
+}
+
 // FindLTXFiles returns a list of files that match filter.
 // The useMetadata parameter is passed through to LTXFiles to control whether accurate timestamps
 // are fetched from metadata. When true (timestamp-based restore), accurate timestamps are required.

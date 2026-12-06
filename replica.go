@@ -281,6 +281,11 @@ func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID
 			r.Logger().Warn("page map not written", "txid", uint64(maxTXID), "error", err.Error())
 		}
 	}
+	if level == 0 && minTXID == 1 && r.db.BaseTXID == 0 {
+		if err := r.db.copyFirstFileAsSnapshot(ctx, info); err != nil {
+			return err
+		}
+	}
 	r.Logger().Debug("ltx file uploaded",
 		"level", info.Level,
 		"minTXID", info.MinTXID,
