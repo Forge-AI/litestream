@@ -356,6 +356,47 @@ func namedFiles(t *testing.T, store *Store, db *countedDB) []compactedName {
 	return names
 }
 
+func TestStore_ANewDatabaseUploadsItsFirstLevelZeroFileWhenAnotherDatabasesSyncWakesTheSnapshotWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		store := NewStore(nil, CompactionLevels{{Level: 0}, {Level: 1, Interval: time.Minute}})
+		if err := store.Open(ctx); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		waking := registerCounted(t, store, dir, "waking")
+		fresh := registerCounted(t, store, dir, "fresh")
+
+		time.Sleep(time.Second)
+		if _, err := fresh.app.Exec(`INSERT INTO t VALUES (0)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.SyncDB(ctx, fresh.path, false, false); err != nil {
+			t.Fatal(err)
+		}
+		waking.write(t, store, 0)
+		synctest.Wait()
+		fresh.write(t, store, 1)
+		synctest.Wait()
+
+		if l0 := uploadedFiles(t, fresh, 0); len(l0) != 2 || l0[0].MinTXID != 1 {
+			t.Fatalf("fresh database level-0 files=%v, want txids 1 and 2", l0)
+		}
+		if snaps := uploadedFiles(t, fresh, SnapshotLevel); len(snaps) != 1 || snaps[0].MaxTXID != 2 {
+			t.Fatalf("fresh database snapshots=%v, want one through txid 2", snaps)
+		}
+
+		for _, db := range []*countedDB{waking, fresh} {
+			if err := db.app.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func uploadedFiles(t *testing.T, db *countedDB, level int) []*ltx.FileInfo {
 	t.Helper()
 	infos, err := FindLTXFiles(context.Background(), db.client, level, false, func(*ltx.FileInfo) (bool, error) {

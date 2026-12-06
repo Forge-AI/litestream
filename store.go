@@ -519,6 +519,9 @@ func (s *Store) payLevel(ctx context.Context, db *DB, lvl *CompactionLevel) (sti
 	if !db.IsOpen() {
 		return false
 	}
+	if db.Replica.Pos().IsZero() {
+		return true
+	}
 	if lvl.Level != SnapshotLevel && db.BaseTXID == 0 {
 		if snapshotInfo, err := db.MaxLTXFileInfo(ctx, SnapshotLevel); err == nil && snapshotInfo.MaxTXID == 0 {
 			return true
