@@ -81,10 +81,8 @@ func TestStore_Open_InitErrorDoesNotOpenDBs(t *testing.T) {
 
 func TestStore_CompactDB(t *testing.T) {
 	t.Run("L1", func(t *testing.T) {
-		db0, sqldb0 := testingutil.MustOpenDBs(t)
+		db0, sqldb0 := testingutil.MustOpenDBsOn(t, testingutil.FileClientThatCannotCopy{ReplicaClient: testingutil.NewFileReplicaClient(t)})
 		defer testingutil.MustCloseDBs(t, db0, sqldb0)
-
-		db0.Replica.Client = testingutil.FileClientThatCannotCopy{ReplicaClient: testingutil.NewFileReplicaClient(t)}
 
 		db1, sqldb1 := testingutil.MustOpenDBs(t)
 		defer testingutil.MustCloseDBs(t, db1, sqldb1)
@@ -132,9 +130,8 @@ func TestStore_CompactDB(t *testing.T) {
 	})
 
 	t.Run("Snapshot", func(t *testing.T) {
-		db0, sqldb0 := testingutil.MustOpenDBs(t)
+		db0, sqldb0 := testingutil.MustOpenDBsOn(t, testingutil.FileClientThatCannotCopy{ReplicaClient: testingutil.NewFileReplicaClient(t)})
 		defer testingutil.MustCloseDBs(t, db0, sqldb0)
-		db0.Replica.Client = testingutil.FileClientThatCannotCopy{ReplicaClient: testingutil.NewFileReplicaClient(t)}
 
 		levels := litestream.CompactionLevels{
 			{Level: 0},
@@ -270,7 +267,7 @@ func TestStore_CompactDB(t *testing.T) {
 	})
 
 	t.Run("L1AfterReopen", func(t *testing.T) {
-		client := testingutil.NewFileReplicaClient(t)
+		client := testingutil.FileClientThatCannotCopy{ReplicaClient: testingutil.NewFileReplicaClient(t)}
 		path := filepath.Join(t.TempDir(), "db")
 		openDB := func() *litestream.DB {
 			db := testingutil.NewDB(t, path)

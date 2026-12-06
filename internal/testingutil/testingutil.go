@@ -190,11 +190,24 @@ func MustOpenDB(tb testing.TB) *litestream.DB {
 // MustOpenDBAt returns a new instance of a DB for a given path.
 func MustOpenDBAt(tb testing.TB, path string) *litestream.DB {
 	tb.Helper()
+	return MustOpenDBAtOn(tb, path, NewFileReplicaClient(tb))
+}
+
+// MustOpenDBsOn returns a new DB replicating to client, and its SQL DB.
+func MustOpenDBsOn(tb testing.TB, client litestream.ReplicaClient) (*litestream.DB, *sql.DB) {
+	tb.Helper()
+	db := MustOpenDBAtOn(tb, filepath.Join(tb.TempDir(), "db"), client)
+	return db, MustOpenSQLDB(tb, db.Path())
+}
+
+// MustOpenDBAtOn returns a new DB at path replicating to client.
+func MustOpenDBAtOn(tb testing.TB, path string, client litestream.ReplicaClient) *litestream.DB {
+	tb.Helper()
 	db := NewDB(tb, path)
 	db.MonitorInterval = 0     // disable background goroutine
 	db.ShutdownSyncTimeout = 0 // disable shutdown sync retry for faster tests
 	db.Replica = litestream.NewReplica(db)
-	db.Replica.Client = NewFileReplicaClient(tb)
+	db.Replica.Client = client
 	db.Replica.MonitorEnabled = false // disable background goroutine
 	if err := db.Open(); err != nil {
 		tb.Fatal(err)
