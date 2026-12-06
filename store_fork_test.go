@@ -289,6 +289,7 @@ func TestStore_DatabaseWithoutBaseStillSnapshots(t *testing.T) {
 
 		time.Sleep(time.Second)
 		db.write(t, store, 0)
+		synctest.Wait()
 		snaps := sortedFiles(t, db.client, SnapshotLevel)
 		if len(snaps) != 1 || snaps[0].MaxTXID != 1 {
 			t.Fatalf("after first write snapshots=%v, want 1 snapshot at txid 1", snaps)
@@ -296,6 +297,7 @@ func TestStore_DatabaseWithoutBaseStillSnapshots(t *testing.T) {
 
 		time.Sleep(24 * time.Hour)
 		db.write(t, store, 1)
+		synctest.Wait()
 		snaps = sortedFiles(t, db.client, SnapshotLevel)
 		if len(snaps) != 2 || snaps[1].MaxTXID != 2 {
 			t.Fatalf("after 24h boundary snapshots=%v, want 2 snapshots through txid 2", snaps)
