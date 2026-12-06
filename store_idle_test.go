@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -174,13 +175,15 @@ func TestStore_ALevelCompactsOncePerIntervalAndPaysWhatItOwesAfterTheBoundary(t 
 		time.Sleep(58 * time.Second)
 		db.write(t, store, 1)
 		time.Sleep(2 * time.Second)
-		store.pay(ctx, registered)
+		store.pay(registered)
+		synctest.Wait()
 		if got := len(uploadedFiles(t, db, 1)); got != 1 {
 			t.Fatalf("the first pay after the boundary left %d level-one files, want 1", got)
 		}
 
 		time.Sleep(time.Second)
 		db.write(t, store, 2)
+		synctest.Wait()
 		if got := len(uploadedFiles(t, db, 1)); got != 1 {
 			t.Errorf("a write in the interval level one already compacted in left %d level-one files, want 1: the level compacts once per interval", got)
 		}
@@ -189,7 +192,8 @@ func TestStore_ALevelCompactsOncePerIntervalAndPaysWhatItOwesAfterTheBoundary(t 
 		}
 
 		time.Sleep(time.Minute)
-		store.pay(ctx, registered)
+		store.pay(registered)
+		synctest.Wait()
 		if got := len(uploadedFiles(t, db, 1)); got != 2 {
 			t.Errorf("the first pay after the next boundary left %d level-one files, want 2", got)
 		}
@@ -201,6 +205,132 @@ func TestStore_ALevelCompactsOncePerIntervalAndPaysWhatItOwesAfterTheBoundary(t 
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestStore_ASyncAnswersBeforeTheCompactionItOwesAtAnyDatabaseSize(t *testing.T) {
+	for _, rows := range []int{1, 4096} {
+		for _, level := range []int{1, SnapshotLevel} {
+			t.Run(fmt.Sprintf("%d rows, level %d held", rows, level), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { syncPastAHeldLevel(t, rows, level) })
+			})
+		}
+	}
+}
+
+func syncPastAHeldLevel(t *testing.T, rows, level int) {
+	ctx := context.Background()
+	store := NewStore(nil, CompactionLevels{
+		{Level: 0},
+		{Level: 1, Interval: time.Minute},
+	})
+	store.RetentionEnabled = false
+	if err := store.Open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "served")
+	create, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := create.Exec(`CREATE TABLE t (id INT, b BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := create.Close(); err != nil {
+		t.Fatal(err)
+	}
+	inner, err := NewReplicaClientFromURL("file://" + filepath.Join(dir, "replica"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &heldLevelClient{ReplicaClient: inner, level: level, held: make(chan struct{}), release: make(chan struct{})}
+	db := NewDB(path)
+	db.MonitorInterval = 0
+	db.RetentionEnabled = false
+	db.Replica = NewReplica(db)
+	db.Replica.MonitorEnabled = false
+	db.Replica.Client = client
+	if _, err := store.RegisterDB(db); err != nil {
+		t.Fatal(err)
+	}
+	app, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncAndWait := func(checkpoint bool) {
+		t.Helper()
+		if _, err := store.SyncDB(ctx, path, true, checkpoint); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert := func(n int) {
+		t.Helper()
+		if _, err := app.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) INSERT INTO t SELECT i, randomblob(1024) FROM n`, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	insert(rows)
+	syncAndWait(false)
+	if level == 1 {
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		insert(1)
+		syncAndWait(false)
+	}
+	<-client.held
+	uploaded := client.levelZero.Load()
+	insert(1)
+	syncAndWait(false)
+	insert(1)
+	syncAndWait(true)
+	insert(1)
+	syncAndWait(false)
+	if got := client.levelZero.Load() - uploaded; got < 2 {
+		t.Errorf("syncs while level %d was held uploaded %d level-zero files, want at least 2", level, got)
+	}
+
+	close(client.release)
+	synctest.Wait()
+	files, err := FindLTXFiles(ctx, inner, level, false, func(*ltx.FileInfo) (bool, error) { return true, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) == 0 {
+		t.Errorf("the released level %d left no file", level)
+	}
+
+	if err := app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type heldLevelClient struct {
+	ReplicaClient
+	level     int
+	held      chan struct{}
+	holding   sync.Once
+	release   chan struct{}
+	levelZero atomic.Int64
+}
+
+func (c *heldLevelClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if level == c.level {
+		c.holding.Do(func() { close(c.held) })
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	info, err := c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+	if err == nil && level == 0 {
+		c.levelZero.Add(1)
+	}
+	return info, err
 }
 
 type compactedName struct {
@@ -224,6 +354,206 @@ func namedFiles(t *testing.T, store *Store, db *countedDB) []compactedName {
 		names = append(names, name)
 	}
 	return names
+}
+
+func TestStore_ANewDatabaseUploadsItsFirstLevelZeroFileWhenAnotherDatabasesSyncWakesTheSnapshotWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		store := NewStore(nil, CompactionLevels{{Level: 0}, {Level: 1, Interval: time.Minute}})
+		if err := store.Open(ctx); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		uploading := func(c *countedClient) ReplicaClient { return uploadingClient{c} }
+		waking := registerCountedThrough(t, store, dir, "waking", uploading)
+		fresh := registerCountedThrough(t, store, dir, "fresh", uploading)
+
+		time.Sleep(time.Second)
+		if _, err := fresh.app.Exec(`INSERT INTO t VALUES (0)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.SyncDB(ctx, fresh.path, false, false); err != nil {
+			t.Fatal(err)
+		}
+		waking.write(t, store, 0)
+		synctest.Wait()
+		fresh.write(t, store, 1)
+		synctest.Wait()
+
+		if l0 := uploadedFiles(t, fresh, 0); len(l0) != 2 || l0[0].MinTXID != 1 {
+			t.Fatalf("fresh database level-0 files=%v, want txids 1 and 2", l0)
+		}
+		if snaps := uploadedFiles(t, fresh, SnapshotLevel); len(snaps) != 1 || snaps[0].MaxTXID != 2 {
+			t.Fatalf("fresh database snapshots=%v, want one through txid 2", snaps)
+		}
+
+		for _, db := range []*countedDB{waking, fresh} {
+			if err := db.app.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestStore_ANewDatabaseThatUnregistersRightAfterItsFirstSyncHasASnapshotAndCompacts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		store := NewStore(nil, CompactionLevels{{Level: 0}, {Level: 1, Interval: time.Minute}})
+		if err := store.Open(ctx); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		db := registerCounted(t, store, dir, "db")
+
+		time.Sleep(time.Second)
+		db.write(t, store, 0)
+		if err := store.UnregisterDB(ctx, db.path); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if snaps := uploadedFiles(t, db, SnapshotLevel); len(snaps) != 1 || snaps[0].MinTXID != 1 || snaps[0].MaxTXID != 1 {
+			t.Fatalf("snapshots after an unregister right after the first sync=%v, want one for txid 1", snaps)
+		}
+		if copies, writes := db.client.copies.Load(), db.client.snapshotWrites.Load(); copies != 1 || writes != 0 {
+			t.Fatalf("the first sync made %d copies and %d snapshot uploads, want 1 copy and no upload", copies, writes)
+		}
+		if err := db.app.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		again := registerCounted(t, store, dir, "db")
+		time.Sleep(time.Minute)
+		again.write(t, store, 1)
+		synctest.Wait()
+		if l1 := uploadedFiles(t, again, 1); len(l1) != 1 {
+			t.Fatalf("level-one files after the next registration's write=%v, want one", l1)
+		}
+
+		if err := again.app.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestStore_ANewDatabaseWhoseFirstSyncCopyFailsSyncsAndUploadsItsSnapshotInTheBackground(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		store := NewStore(nil, CompactionLevels{{Level: 0}, {Level: 1, Interval: time.Minute}})
+		if err := store.Open(ctx); err != nil {
+			t.Fatal(err)
+		}
+		db := registerCountedThrough(t, store, t.TempDir(), "db", func(c *countedClient) ReplicaClient { return copyFailingClient{c} })
+
+		time.Sleep(time.Second)
+		db.write(t, store, 0)
+		synctest.Wait()
+
+		if snaps := uploadedFiles(t, db, SnapshotLevel); len(snaps) != 1 || snaps[0].MinTXID != 1 || snaps[0].MaxTXID != 1 {
+			t.Fatalf("snapshots after a failed first-sync copy=%v, want one uploaded for txid 1", snaps)
+		}
+		if writes := db.client.snapshotWrites.Load(); writes != 1 {
+			t.Fatalf("snapshot uploads after a failed first-sync copy=%d, want 1", writes)
+		}
+
+		if err := db.app.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestStore_ADatabaseWithNoSnapshotAndAChainFromTheFirstTransactionCompacts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		store := NewStore(nil, CompactionLevels{{Level: 0}, {Level: 1, Interval: time.Minute}})
+		if err := store.Open(ctx); err != nil {
+			t.Fatal(err)
+		}
+		db := registerCountedThrough(t, store, t.TempDir(), "db", func(c *countedClient) ReplicaClient { return snapshotRefusingClient{c} })
+
+		time.Sleep(time.Second)
+		db.write(t, store, 0)
+		time.Sleep(time.Minute)
+		db.write(t, store, 1)
+		synctest.Wait()
+
+		if snaps := uploadedFiles(t, db, SnapshotLevel); len(snaps) != 0 {
+			t.Fatalf("snapshots=%v, want none", snaps)
+		}
+		l1 := uploadedFiles(t, db, 1)
+		if len(l1) == 0 || l1[0].MinTXID != 1 || l1[len(l1)-1].MaxTXID != 2 {
+			t.Fatalf("level-one files=%d, want a chain from txid 1 through 2", len(l1))
+		}
+
+		if err := db.app.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestStore_TheFirstSyncCopyCostsEveryDatabaseTheSameAtAnyNAndLessThanUploadingTheSnapshot(t *testing.T) {
+	type cost struct{ calls, lists int64 }
+	firstSyncs := func(t *testing.T, n int, wrap func(*countedClient) ReplicaClient) []cost {
+		ctx := context.Background()
+		store := NewStore(nil, CompactionLevels{{Level: 0}, {Level: 1, Interval: time.Minute}})
+		if err := store.Open(ctx); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		dbs := make([]*countedDB, n)
+		for i := range dbs {
+			dbs[i] = registerCountedThrough(t, store, dir, fmt.Sprint(i), wrap)
+		}
+		time.Sleep(time.Second)
+		for _, db := range dbs {
+			db.write(t, store, 0)
+		}
+		synctest.Wait()
+		costs := make([]cost, n)
+		for i, db := range dbs {
+			if copies, writes := db.client.copies.Load(), db.client.snapshotWrites.Load(); copies+writes != 1 {
+				t.Fatalf("db %d made %d snapshot copies and %d snapshot uploads, want one of them", i, copies, writes)
+			}
+			costs[i] = cost{db.client.calls.Load(), db.client.lists.Load()}
+			if err := db.app.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return costs
+	}
+	uploading := func(c *countedClient) ReplicaClient { return uploadingClient{c} }
+	copying := func(c *countedClient) ReplicaClient { return c }
+
+	for _, n := range []int{1, 100} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				uploaded := firstSyncs(t, n, uploading)
+				copied := firstSyncs(t, n, copying)
+				for i := range copied {
+					if copied[i] != copied[0] {
+						t.Fatalf("db %d of %d: a first sync that copies its snapshot cost %+v, want %+v as for db 0", i, n, copied[i], copied[0])
+					}
+					if copied[i].calls >= uploaded[i].calls || copied[i].lists > uploaded[i].lists {
+						t.Fatalf("db %d of %d: a first sync that copies its snapshot cost %+v, want fewer calls and no more listings than uploading it in the background, %+v", i, n, copied[i], uploaded[i])
+					}
+				}
+			})
+		})
+	}
 }
 
 func uploadedFiles(t *testing.T, db *countedDB, level int) []*ltx.FileInfo {
@@ -288,6 +618,7 @@ func dropAndIdle(t *testing.T, n int) int64 {
 	for _, db := range dbs {
 		db.write(t, store, 1)
 	}
+	synctest.Wait()
 
 	down.Store(true)
 	for _, db := range dbs {
@@ -381,12 +712,17 @@ type countedDB struct {
 
 func registerCounted(t *testing.T, store *Store, dir, name string) *countedDB {
 	t.Helper()
+	return registerCountedThrough(t, store, dir, name, func(c *countedClient) ReplicaClient { return c })
+}
+
+func registerCountedThrough(t *testing.T, store *Store, dir, name string, wrap func(*countedClient) ReplicaClient) *countedDB {
+	t.Helper()
 	path := filepath.Join(dir, name)
 	create, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := create.Exec(`CREATE TABLE t (id INT)`); err != nil {
+	if _, err := create.Exec(`CREATE TABLE IF NOT EXISTS t (id INT)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := create.Close(); err != nil {
@@ -401,7 +737,7 @@ func registerCounted(t *testing.T, store *Store, dir, name string) *countedDB {
 	db.SyncDriven = true
 	db.RetentionEnabled = false
 	db.Replica = NewReplica(db)
-	db.Replica.Client = client
+	db.Replica.Client = wrap(client)
 	if _, err := store.RegisterDB(db); err != nil {
 		t.Fatal(err)
 	}
@@ -428,6 +764,7 @@ type countedClient struct {
 	lists          atomic.Int64
 	writes         atomic.Int64
 	snapshotWrites atomic.Int64
+	copies         atomic.Int64
 	refusing       atomic.Bool
 	down           *atomic.Bool
 }
@@ -479,6 +816,31 @@ func (c *countedClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 		return err
 	}
 	return c.ReplicaClient.DeleteLTXFiles(ctx, a)
+}
+
+func (c *countedClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, level int) (*ltx.FileInfo, error) {
+	c.copies.Add(1)
+	if err := c.call(); err != nil {
+		return nil, err
+	}
+	return c.ReplicaClient.(LTXCopier).CopyLTXFile(ctx, src, level)
+}
+
+type uploadingClient struct{ ReplicaClient }
+
+type copyFailingClient struct{ ReplicaClient }
+
+func (copyFailingClient) CopyLTXFile(context.Context, *ltx.FileInfo, int) (*ltx.FileInfo, error) {
+	return nil, errNetworkDown
+}
+
+type snapshotRefusingClient struct{ ReplicaClient }
+
+func (c snapshotRefusingClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if level == SnapshotLevel {
+		return nil, refusal{}
+	}
+	return c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
 }
 
 type refusal struct{}

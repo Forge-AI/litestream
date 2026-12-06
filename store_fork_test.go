@@ -93,7 +93,8 @@ func TestStore_ForkNeverSnapshotsCompactsAndRetains(t *testing.T) {
 		}
 		time.Sleep(24 * time.Hour)
 		synctest.Wait()
-		store.pay(ctx, registered)
+		store.pay(registered)
+		synctest.Wait()
 
 		allLevels := append(slices.Clone(levels[1:]), store.SnapshotLevel())
 		for _, lvl := range allLevels {
@@ -236,7 +237,8 @@ func runForksAcrossDayBoundary(t *testing.T, template []byte, base ltx.TXID, com
 	allLevels := append(slices.Clone(levels[1:]), store.SnapshotLevel())
 	var totalWrites int64
 	for i, f := range forks {
-		store.pay(ctx, dbs[i])
+		store.pay(dbs[i])
+		synctest.Wait()
 		for _, lvl := range allLevels {
 			if _, err := store.CompactDB(ctx, dbs[i], lvl); !errors.Is(err, ErrNoCompaction) {
 				t.Fatalf("fork %d level %d returned %v, want ErrNoCompaction", i, lvl.Level, err)
@@ -287,6 +289,7 @@ func TestStore_DatabaseWithoutBaseStillSnapshots(t *testing.T) {
 
 		time.Sleep(time.Second)
 		db.write(t, store, 0)
+		synctest.Wait()
 		snaps := sortedFiles(t, db.client, SnapshotLevel)
 		if len(snaps) != 1 || snaps[0].MaxTXID != 1 {
 			t.Fatalf("after first write snapshots=%v, want 1 snapshot at txid 1", snaps)
@@ -294,6 +297,7 @@ func TestStore_DatabaseWithoutBaseStillSnapshots(t *testing.T) {
 
 		time.Sleep(24 * time.Hour)
 		db.write(t, store, 1)
+		synctest.Wait()
 		snaps = sortedFiles(t, db.client, SnapshotLevel)
 		if len(snaps) != 2 || snaps[1].MaxTXID != 2 {
 			t.Fatalf("after 24h boundary snapshots=%v, want 2 snapshots through txid 2", snaps)

@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	sftpserver "github.com/pkg/sftp"
+	"github.com/superfly/ltx"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/benbjohnson/litestream"
@@ -189,11 +190,24 @@ func MustOpenDB(tb testing.TB) *litestream.DB {
 // MustOpenDBAt returns a new instance of a DB for a given path.
 func MustOpenDBAt(tb testing.TB, path string) *litestream.DB {
 	tb.Helper()
+	return MustOpenDBAtOn(tb, path, NewFileReplicaClient(tb))
+}
+
+// MustOpenDBsOn returns a new DB replicating to client, and its SQL DB.
+func MustOpenDBsOn(tb testing.TB, client litestream.ReplicaClient) (*litestream.DB, *sql.DB) {
+	tb.Helper()
+	db := MustOpenDBAtOn(tb, filepath.Join(tb.TempDir(), "db"), client)
+	return db, MustOpenSQLDB(tb, db.Path())
+}
+
+// MustOpenDBAtOn returns a new DB at path replicating to client.
+func MustOpenDBAtOn(tb testing.TB, path string, client litestream.ReplicaClient) *litestream.DB {
+	tb.Helper()
 	db := NewDB(tb, path)
 	db.MonitorInterval = 0     // disable background goroutine
 	db.ShutdownSyncTimeout = 0 // disable shutdown sync retry for faster tests
 	db.Replica = litestream.NewReplica(db)
-	db.Replica.Client = NewFileReplicaClient(tb)
+	db.Replica.Client = client
 	db.Replica.MonitorEnabled = false // disable background goroutine
 	if err := db.Open(); err != nil {
 		tb.Fatal(err)
@@ -272,6 +286,14 @@ func NewReplicaClient(tb testing.TB, typ string) litestream.ReplicaClient {
 func NewFileReplicaClient(tb testing.TB) *file.ReplicaClient {
 	tb.Helper()
 	return file.NewReplicaClient(tb.TempDir())
+}
+
+// FileClientThatCannotCopy is a file client that answers every copy with
+// litestream.ErrLTXCopyUnavailable, as a client without copy credentials does.
+type FileClientThatCannotCopy struct{ *file.ReplicaClient }
+
+func (FileClientThatCannotCopy) CopyLTXFile(context.Context, *ltx.FileInfo, int) (*ltx.FileInfo, error) {
+	return nil, litestream.ErrLTXCopyUnavailable
 }
 
 // NewS3ReplicaClient returns a new client for integration testing.

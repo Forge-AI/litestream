@@ -123,6 +123,10 @@ func TestDB_CompactionAndSnapshotNameTheirUploadsInTheMetaDirectory(t *testing.T
 	if err := db.Replica.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
+	first, err := db.MaxLTXFileInfo(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	l1, err := db.Compact(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -136,7 +140,8 @@ func TestDB_CompactionAndSnapshotNameTheirUploadsInTheMetaDirectory(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := fmt.Sprintf("{\"level\":1,\"min\":%d,\"max\":%d,\"size\":%d}\n{\"level\":%d,\"min\":%d,\"max\":%d,\"size\":%d}\n",
+	want := fmt.Sprintf("{\"level\":%d,\"min\":%d,\"max\":%d,\"size\":%d}\n{\"level\":1,\"min\":%d,\"max\":%d,\"size\":%d}\n{\"level\":%d,\"min\":%d,\"max\":%d,\"size\":%d}\n",
+		litestream.SnapshotLevel, first.MinTXID, first.MaxTXID, first.Size,
 		l1.MinTXID, l1.MaxTXID, l1.Size, litestream.SnapshotLevel, snapshot.MinTXID, snapshot.MaxTXID, snapshot.Size)
 	if string(named) != want {
 		t.Fatalf("compacted file:\n%s\nwant:\n%s", named, want)

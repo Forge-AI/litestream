@@ -253,6 +253,22 @@ func (c *ReplicaClient) DeleteHead(ctx context.Context, key string) error {
 	return nil
 }
 
+// CopyLTXFile copies an LTX file to another level inside the bucket.
+func (c *ReplicaClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, level int) (*ltx.FileInfo, error) {
+	if err := c.Init(ctx); err != nil {
+		return nil, err
+	}
+	from := c.bkt.Object(litestream.LTXFilePath(c.Path, src.Level, src.MinTXID, src.MaxTXID))
+	copier := c.bkt.Object(litestream.LTXFilePath(c.Path, level, src.MinTXID, src.MaxTXID)).CopierFrom(from)
+	copier.Metadata = map[string]string{MetadataKeyTimestamp: src.CreatedAt.Format(time.RFC3339Nano)}
+	attrs, err := copier.Run(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("gs: copy %s/%s to level %d: %w", from.BucketName(), from.ObjectName(), level, err)
+	}
+	internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "COPY").Inc()
+	return &ltx.FileInfo{Level: level, MinTXID: src.MinTXID, MaxTXID: src.MaxTXID, Size: attrs.Size, CreatedAt: src.CreatedAt}, nil
+}
+
 // WriteLTXFile writes an LTX file from rd to a remote path.
 func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, rd io.Reader) (info *ltx.FileInfo, err error) {
 	if err := c.Init(ctx); err != nil {

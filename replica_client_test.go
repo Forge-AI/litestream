@@ -373,6 +373,39 @@ func TestReplicaClient_S3_UploaderConfig(t *testing.T) {
 	})
 }
 
+func TestReplicaClient_S3_CopyKeepsTheSourceTimestampWithoutAMetadataDirective(t *testing.T) {
+	if !slices.Contains(testingutil.ReplicaClientTypes(), "s3") {
+		t.Skip("Skipping S3-specific copy test")
+	}
+
+	RunWithReplicaClient(t, "CopyKeepsTimestamp", func(t *testing.T, c litestream.ReplicaClient) {
+		t.Helper()
+		t.Parallel()
+
+		ctx := context.Background()
+		created := time.Now().Add(-time.Hour).Truncate(time.Millisecond).UTC()
+		src, err := c.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(createLTXDataWithTimestamp(1, 1, created, []byte("payload"))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.(litestream.LTXCopier).CopyLTXFile(ctx, src, litestream.SnapshotLevel); err != nil {
+			t.Fatal(err)
+		}
+
+		itr, err := c.LTXFiles(ctx, litestream.SnapshotLevel, 0, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		infos, err := ltx.SliceFileIterator(itr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(infos) != 1 || infos[0].MinTXID != 1 || infos[0].MaxTXID != 1 || !infos[0].CreatedAt.Equal(created) {
+			t.Fatalf("level-9 files after the copy=%v, want one for txid 1 whose stored timestamp is the source's %s", infos, created)
+		}
+	})
+}
+
 // TestReplicaClient_S3_ErrorContext tests that S3 errors include helpful context
 func TestReplicaClient_S3_ErrorContext(t *testing.T) {
 	// Only run for S3 integration tests

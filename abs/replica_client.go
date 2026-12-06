@@ -3,6 +3,7 @@ package abs
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -50,6 +51,7 @@ var _ litestream.PageMapClient = (*ReplicaClient)(nil)
 type ReplicaClient struct {
 	mu     sync.Mutex
 	client *azblob.Client
+	sas    func(context.Context) (string, error)
 	logger *slog.Logger
 
 	// Azure credentials
@@ -166,7 +168,9 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 	clientOptions.Transport = customeredge.Client{HTTP: &http.Client{Transport: litestream.Transport}, Name: "litestream_abs"}
 	var client *azblob.Client
 	if c.Credentials.URL != "" {
-		clientOptions.PerCallPolicies = append(clientOptions.PerCallPolicies, &sasPolicy{source: c.Credentials})
+		sas := &sasPolicy{source: c.Credentials}
+		c.sas = sas.current
+		clientOptions.PerCallPolicies = append(clientOptions.PerCallPolicies, sas)
 		client, err = azblob.NewClientWithNoCredential(endpoint, clientOptions)
 		if err != nil {
 			return fmt.Errorf("abs: cannot create azure blob client for the database's SAS: %w", err)
@@ -180,6 +184,7 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 		}
 		// Strip leading "?" if present to avoid double "?"
 		endpointWithSAS := fmt.Sprintf("%s?%s", endpoint, strings.TrimPrefix(sasToken, "?"))
+		c.sas = func(context.Context) (string, error) { return strings.TrimPrefix(sasToken, "?"), nil }
 		client, err = azblob.NewClientWithNoCredential(endpointWithSAS, clientOptions)
 		if err != nil {
 			return fmt.Errorf("abs: cannot create azure blob client with SAS token: %w", err)
@@ -366,6 +371,54 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		Size:      rc.N(),
 		CreatedAt: timestamp,
 	}, nil
+}
+
+// CopyLTXFile copies an LTX file to another level inside the container. Only a
+// client that authenticates with a SAS can authorize the copy's source, so any
+// other client answers litestream.ErrLTXCopyUnavailable.
+func (c *ReplicaClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, level int) (*ltx.FileInfo, error) {
+	const putBlobFromURLMaxSize = 5000 << 20
+	const stageBlockFromURLSize = 4000 << 20
+	if err := c.Init(ctx); err != nil {
+		return nil, err
+	}
+	if c.sas == nil {
+		return nil, litestream.ErrLTXCopyUnavailable
+	}
+	token, err := c.sas(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("abs: sas for the copy source in %s: %w", c.Bucket, err)
+	}
+
+	container := c.client.ServiceClient().NewContainerClient(c.Bucket)
+	source, err := url.Parse(container.NewBlobClient(litestream.LTXFilePath(c.Path, src.Level, src.MinTXID, src.MaxTXID)).URL())
+	if err != nil {
+		return nil, fmt.Errorf("abs: copy source url: %w", err)
+	}
+	source.RawQuery = token
+	key := litestream.LTXFilePath(c.Path, level, src.MinTXID, src.MaxTXID)
+	dst := container.NewBlockBlobClient(key)
+	headers := &blob.HTTPHeaders{BlobContentType: to.Ptr("application/octet-stream")}
+	metadata := map[string]*string{MetadataKeyTimestamp: to.Ptr(src.CreatedAt.Format(time.RFC3339Nano))}
+
+	if src.Size <= putBlobFromURLMaxSize {
+		_, err = dst.UploadBlobFromURL(ctx, source.String(), &blockblob.UploadBlobFromURLOptions{HTTPHeaders: headers, Metadata: metadata, Tier: to.Ptr(blob.AccessTierHot)})
+	} else {
+		var blocks []string
+		for offset := int64(0); offset < src.Size && err == nil; offset += stageBlockFromURLSize {
+			id := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%08d", len(blocks)))
+			blocks = append(blocks, id)
+			_, err = dst.StageBlockFromURL(ctx, id, source.String(), &blockblob.StageBlockFromURLOptions{Range: blob.HTTPRange{Offset: offset, Count: min(stageBlockFromURLSize, src.Size-offset)}})
+		}
+		if err == nil {
+			_, err = dst.CommitBlockList(ctx, blocks, &blockblob.CommitBlockListOptions{HTTPHeaders: headers, Metadata: metadata, Tier: to.Ptr(blob.AccessTierHot)})
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("abs: copy ltx file to %s/%s: %w", c.Bucket, key, err)
+	}
+	internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "COPY").Inc()
+	return &ltx.FileInfo{Level: level, MinTXID: src.MinTXID, MaxTXID: src.MaxTXID, Size: src.Size, CreatedAt: src.CreatedAt}, nil
 }
 
 // OpenLTXFile returns a reader for an LTX file.

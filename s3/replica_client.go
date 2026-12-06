@@ -910,6 +910,93 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	}, nil
 }
 
+// CopyLTXFile copies an LTX file to another level inside the bucket. A file
+// past CopyObject's 5 GiB limit is copied in parts.
+func (c *ReplicaClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, level int) (*ltx.FileInfo, error) {
+	const copyObjectMaxSize = 5 << 30
+	const copyPartSize = 1 << 30
+	if err := c.Init(ctx); err != nil {
+		return nil, err
+	}
+
+	filename := ltx.FormatFilename(src.MinTXID, src.MaxTXID)
+	source := (&url.URL{Path: c.Bucket + "/" + c.Path + "/" + fmt.Sprintf("%04x/%s", src.Level, filename)}).EscapedPath()
+	put := c.putObjectInput(c.Path+"/"+fmt.Sprintf("%04x/%s", level, filename), src.CreatedAt)
+	info := &ltx.FileInfo{Level: level, MinTXID: src.MinTXID, MaxTXID: src.MaxTXID, Size: src.Size, CreatedAt: src.CreatedAt}
+
+	if src.Size <= copyObjectMaxSize {
+		if _, err := c.s3.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:                         put.Bucket,
+			Key:                            put.Key,
+			CopySource:                     aws.String(source),
+			StorageClass:                   put.StorageClass,
+			SSECustomerAlgorithm:           put.SSECustomerAlgorithm,
+			SSECustomerKey:                 put.SSECustomerKey,
+			SSECustomerKeyMD5:              put.SSECustomerKeyMD5,
+			CopySourceSSECustomerAlgorithm: put.SSECustomerAlgorithm,
+			CopySourceSSECustomerKey:       put.SSECustomerKey,
+			CopySourceSSECustomerKeyMD5:    put.SSECustomerKeyMD5,
+			ServerSideEncryption:           put.ServerSideEncryption,
+			SSEKMSKeyId:                    put.SSEKMSKeyId,
+		}); err != nil {
+			return nil, fmt.Errorf("s3: copy %s to %s: %w", source, *put.Key, err)
+		}
+		internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "COPY").Inc()
+		return info, nil
+	}
+
+	upload, err := c.s3.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket:               put.Bucket,
+		Key:                  put.Key,
+		Metadata:             put.Metadata,
+		StorageClass:         put.StorageClass,
+		SSECustomerAlgorithm: put.SSECustomerAlgorithm,
+		SSECustomerKey:       put.SSECustomerKey,
+		SSECustomerKeyMD5:    put.SSECustomerKeyMD5,
+		ServerSideEncryption: put.ServerSideEncryption,
+		SSEKMSKeyId:          put.SSEKMSKeyId,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("s3: start copy of %s to %s: %w", source, *put.Key, err)
+	}
+	var parts []types.CompletedPart
+	for offset, number := int64(0), int32(1); offset < src.Size; offset, number = offset+copyPartSize, number+1 {
+		part, err := c.s3.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket:                         put.Bucket,
+			Key:                            put.Key,
+			UploadId:                       upload.UploadId,
+			PartNumber:                     aws.Int32(number),
+			CopySource:                     aws.String(source),
+			CopySourceRange:                aws.String(fmt.Sprintf("bytes=%d-%d", offset, min(offset+copyPartSize, src.Size)-1)),
+			SSECustomerAlgorithm:           put.SSECustomerAlgorithm,
+			SSECustomerKey:                 put.SSECustomerKey,
+			SSECustomerKeyMD5:              put.SSECustomerKeyMD5,
+			CopySourceSSECustomerAlgorithm: put.SSECustomerAlgorithm,
+			CopySourceSSECustomerKey:       put.SSECustomerKey,
+			CopySourceSSECustomerKeyMD5:    put.SSECustomerKeyMD5,
+		})
+		if err != nil {
+			_, _ = c.s3.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: put.Bucket, Key: put.Key, UploadId: upload.UploadId})
+			return nil, fmt.Errorf("s3: copy part %d of %s to %s: %w", number, source, *put.Key, err)
+		}
+		parts = append(parts, types.CompletedPart{ETag: part.CopyPartResult.ETag, PartNumber: aws.Int32(number)})
+	}
+	if _, err := c.s3.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:               put.Bucket,
+		Key:                  put.Key,
+		UploadId:             upload.UploadId,
+		MultipartUpload:      &types.CompletedMultipartUpload{Parts: parts},
+		SSECustomerAlgorithm: put.SSECustomerAlgorithm,
+		SSECustomerKey:       put.SSECustomerKey,
+		SSECustomerKeyMD5:    put.SSECustomerKeyMD5,
+	}); err != nil {
+		_, _ = c.s3.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: put.Bucket, Key: put.Key, UploadId: upload.UploadId})
+		return nil, fmt.Errorf("s3: finish copy of %s to %s: %w", source, *put.Key, err)
+	}
+	internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "COPY").Inc()
+	return info, nil
+}
+
 // uploadLTX uploads LTX data from r to key, choosing between a single
 // PutObject and the multipart uploader based on the object size.
 func (c *ReplicaClient) uploadLTX(ctx context.Context, key string, r io.Reader, partSize int64) (int64, time.Time, *string, error) {
