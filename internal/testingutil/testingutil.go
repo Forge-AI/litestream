@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	sftpserver "github.com/pkg/sftp"
+	"github.com/superfly/ltx"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/benbjohnson/litestream"
@@ -272,6 +273,14 @@ func NewReplicaClient(tb testing.TB, typ string) litestream.ReplicaClient {
 func NewFileReplicaClient(tb testing.TB) *file.ReplicaClient {
 	tb.Helper()
 	return file.NewReplicaClient(tb.TempDir())
+}
+
+// FileClientThatCannotCopy is a file client that answers every copy with
+// litestream.ErrLTXCopyUnavailable, as a client without copy credentials does.
+type FileClientThatCannotCopy struct{ *file.ReplicaClient }
+
+func (FileClientThatCannotCopy) CopyLTXFile(context.Context, *ltx.FileInfo, int) (*ltx.FileInfo, error) {
+	return nil, litestream.ErrLTXCopyUnavailable
 }
 
 // NewS3ReplicaClient returns a new client for integration testing.

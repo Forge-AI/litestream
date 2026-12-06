@@ -84,6 +84,8 @@ func TestStore_CompactDB(t *testing.T) {
 		db0, sqldb0 := testingutil.MustOpenDBs(t)
 		defer testingutil.MustCloseDBs(t, db0, sqldb0)
 
+		db0.Replica.Client = testingutil.FileClientThatCannotCopy{ReplicaClient: testingutil.NewFileReplicaClient(t)}
+
 		db1, sqldb1 := testingutil.MustOpenDBs(t)
 		defer testingutil.MustCloseDBs(t, db1, sqldb1)
 
@@ -132,6 +134,7 @@ func TestStore_CompactDB(t *testing.T) {
 	t.Run("Snapshot", func(t *testing.T) {
 		db0, sqldb0 := testingutil.MustOpenDBs(t)
 		defer testingutil.MustCloseDBs(t, db0, sqldb0)
+		db0.Replica.Client = testingutil.FileClientThatCannotCopy{ReplicaClient: testingutil.NewFileReplicaClient(t)}
 
 		levels := litestream.CompactionLevels{
 			{Level: 0},

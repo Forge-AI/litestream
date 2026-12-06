@@ -282,7 +282,7 @@ func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID
 		}
 	}
 	if level == 0 && minTXID == 1 && r.db.BaseTXID == 0 {
-		if err := r.db.copyFirstFileAsSnapshot(ctx, info); err != nil {
+		if err := r.db.copyFirstFileAsSnapshot(ctx, r.Client, info, f); err != nil {
 			return err
 		}
 	}

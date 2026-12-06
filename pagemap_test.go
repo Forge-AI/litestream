@@ -443,6 +443,24 @@ func TestPageMap_EveryCompactionAndSnapshotUploadRewritesTheMapWithoutMovingItBa
 	}
 }
 
+func TestPageMap_TheFirstSyncCopyPublishesTheMapFromTheUploadedFileWithNoBucketRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rig := openPageMapRig(t, ctx, t.TempDir())
+	rig.client.copies = true
+	rig.exec(t, ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)`)
+	rig.ship(t, ctx)
+
+	mapWrites, mapReads, _ := rig.client.heads()
+	reads, _ := rig.client.taken()
+	if len(reads) != 0 || mapReads != 0 || mapWrites != 1 {
+		t.Fatalf("the first sync's copy read %q, read the bucket's map %d times and put it %d times, want no read and one put", reads, mapReads, mapWrites)
+	}
+	if m := rig.requireMap(t, ctx); m.TXID != 1 {
+		t.Fatalf("the map after the first sync's copy is at %s, want 1", m.TXID)
+	}
+}
+
 func TestPageMap_ARunThatStopsWithoutDetachingLeavesItsMapAtMostSevenUploadsBehindWithNoBucketRead(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -634,6 +652,7 @@ func TestPageMap_APublishReplacesAnOlderMapAndNeverLowersANewerOne(t *testing.T)
 
 type pageMapRecorder struct {
 	*file.ReplicaClient
+	copies     bool
 	mu         sync.Mutex
 	reads      []string
 	listed     int
@@ -697,6 +716,13 @@ func (c *pageMapRecorder) OpenLTXFile(ctx context.Context, level int, minTXID, m
 	c.reads = append(c.reads, fmt.Sprintf("%d/%s", level, ltx.FormatFilename(minTXID, maxTXID)))
 	c.mu.Unlock()
 	return c.ReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+}
+
+func (c *pageMapRecorder) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, level int) (*ltx.FileInfo, error) {
+	if !c.copies {
+		return nil, litestream.ErrLTXCopyUnavailable
+	}
+	return c.ReplicaClient.CopyLTXFile(ctx, src, level)
 }
 
 func (c *pageMapRecorder) taken() ([]string, int) {

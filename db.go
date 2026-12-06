@@ -3899,8 +3899,8 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 	return info, db.writePageMap(ctx, db.Replica.Client, info, nil, true)
 }
 
-func (db *DB) copyFirstFileAsSnapshot(ctx context.Context, first *ltx.FileInfo) error {
-	copier, ok := db.Replica.Client.(LTXCopier)
+func (db *DB) copyFirstFileAsSnapshot(ctx context.Context, client ReplicaClient, first *ltx.FileInfo, local *os.File) error {
+	copier, ok := client.(LTXCopier)
 	if !ok {
 		return nil
 	}
@@ -3917,7 +3917,7 @@ func (db *DB) copyFirstFileAsSnapshot(ctx context.Context, first *ltx.FileInfo) 
 	if err := db.nameCompacted(info); err != nil {
 		return err
 	}
-	if err := db.writePageMap(ctx, db.Replica.Client, info, nil, true); err != nil {
+	if err := db.writePageMap(ctx, client, info, local, true); err != nil {
 		db.Logger.Warn("page map not written", "txid", uint64(info.MaxTXID), "error", err.Error())
 	}
 	return nil
