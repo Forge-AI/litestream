@@ -362,7 +362,7 @@ func releaseAndIdleCompactionRounds(t *testing.T, n int) int64 {
 	}
 	time.Sleep(24 * time.Hour)
 	for _, db := range registered {
-		store.pay(ctx, db)
+		store.pay(db)
 	}
 	synctest.Wait()
 
@@ -381,7 +381,8 @@ func releaseAndIdleCompactionRounds(t *testing.T, n int) int64 {
 		time.Sleep(24 * time.Hour)
 		synctest.Wait()
 		for _, db := range registered {
-			store.pay(ctx, db)
+			store.pay(db)
+			synctest.Wait()
 			for _, lvl := range roundLevels {
 				if _, err := store.CompactDB(ctx, db, lvl); !errors.Is(err, ErrNoCompaction) {
 					t.Fatalf("idle compaction level %d returned %v, want ErrNoCompaction", lvl.Level, err)
