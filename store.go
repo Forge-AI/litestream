@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -111,8 +112,13 @@ type Store struct {
 	cancel func()
 	done   <-chan struct{}
 
+	payers   sync.WaitGroup
+	draining context.Context
+	drain    func()
+
 	owed      map[int]map[*DB]struct{}
 	compacted map[int]map[*DB]time.Time
+	wakes     map[int]chan struct{}
 
 	// The frequency of snapshots.
 	SnapshotInterval time.Duration
@@ -124,8 +130,9 @@ type Store struct {
 	// How often to check for expired L0 files.
 	L0RetentionCheckInterval time.Duration
 
-	// If true, each replica sync pays the compactions, snapshot and retention
-	// its database owes once their level is due.
+	// If true, the store runs one goroutine per compaction level, and each
+	// replica sync wakes the levels its database owes. A sync answers before
+	// any compaction, snapshot or retention it owes runs.
 	CompactionMonitorEnabled bool
 
 	// If true, verify TXID consistency at destination level after each compaction.
@@ -182,15 +189,19 @@ func NewStore(dbs []*DB, levels CompactionLevels) *Store {
 		Logger:                   slog.Default().With(LogKeySystem, LogSystemStore),
 		owed:                     map[int]map[*DB]struct{}{SnapshotLevel: {}},
 		compacted:                map[int]map[*DB]time.Time{SnapshotLevel: {}},
+		wakes:                    map[int]chan struct{}{SnapshotLevel: make(chan struct{}, 1)},
 	}
 	for _, lvl := range levels {
 		s.owed[lvl.Level] = map[*DB]struct{}{}
 		s.compacted[lvl.Level] = map[*DB]time.Time{}
+		if lvl.Level != 0 {
+			s.wakes[lvl.Level] = make(chan struct{}, 1)
+		}
 	}
 
 	for _, db := range dbs {
 		db.owe = s.ower(db)
-		db.pay = func(ctx context.Context) { s.pay(ctx, db) }
+		db.pay = func() { s.pay(db) }
 		db.registered = true
 		db.SetLogger(s.Logger.With(LogKeyDB, filepath.Base(db.Path())))
 		db.L0Retention = s.L0Retention
@@ -201,6 +212,7 @@ func NewStore(dbs []*DB, levels CompactionLevels) *Store {
 		db.RetentionEnabled = s.RetentionEnabled && db.RetentionEnabled
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.draining, s.drain = context.WithCancel(context.Background())
 	return s
 }
 
@@ -249,6 +261,16 @@ func (s *Store) Open(ctx context.Context) error {
 		return err
 	}
 
+	if s.CompactionMonitorEnabled {
+		for _, lvl := range append(slices.Clone(s.levels[1:]), s.SnapshotLevel()) {
+			s.payers.Add(1)
+			go func() {
+				defer s.payers.Done()
+				s.payLevelOwed(s.ctx, lvl)
+			}()
+		}
+	}
+
 	// Start heartbeat monitor if any database has heartbeat configured.
 	s.startHeartbeatMonitorIfNeeded()
 
@@ -265,14 +287,24 @@ func (s *Store) Open(ctx context.Context) error {
 }
 
 func (s *Store) Close(ctx context.Context) (err error) {
-	// Stop the store's monitors before closing the databases. Each database's
-	// Close cancels the compactions, snapshots and retention its syncs pay.
-	s.cancel()
-	s.wg.Wait()
+	// Pay what each database owes before stopping, so the replica restores at
+	// what the last sync shipped. Close's ctx bounds the payments.
+	stop := context.AfterFunc(ctx, s.cancel)
+	defer stop()
+	s.drain()
+	s.payers.Wait()
 
 	s.mu.Lock()
 	dbs := slices.Clone(s.dbs)
 	s.mu.Unlock()
+	if s.CompactionMonitorEnabled {
+		for _, db := range dbs {
+			s.payOwed(s.ctx, db)
+		}
+	}
+
+	s.cancel()
+	s.wg.Wait()
 
 	for _, db := range dbs {
 		if e := db.Close(ctx); e != nil {
@@ -315,7 +347,7 @@ func (s *Store) RegisterDB(db *DB) (*DB, error) {
 
 	// Apply store-wide settings before opening the database.
 	db.owe = s.ower(db)
-	db.pay = func(ctx context.Context) { s.pay(ctx, db) }
+	db.pay = func() { s.pay(db) }
 	db.SetLogger(s.Logger.With(LogKeyDB, filepath.Base(db.Path())))
 	db.L0Retention = s.L0Retention
 	db.ShutdownSyncTimeout = s.ShutdownSyncTimeout
@@ -410,25 +442,23 @@ func (s *Store) owe(db *DB, level int) {
 	}
 }
 
-func (s *Store) takeOwed(db *DB) CompactionLevels {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var owed CompactionLevels
-	for _, lvl := range append(slices.Clone(s.levels), s.SnapshotLevel()) {
-		if _, ok := s.owed[lvl.Level][db]; ok {
-			delete(s.owed[lvl.Level], db)
-			owed = append(owed, lvl)
-		}
-	}
-	return owed
-}
-
-func (s *Store) pay(ctx context.Context, db *DB) {
+func (s *Store) pay(db *DB) {
 	if !s.CompactionMonitorEnabled {
 		return
 	}
-	db.paying.Lock()
-	defer db.paying.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for level, wake := range s.wakes {
+		if _, ok := s.owed[level][db]; ok {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+func (s *Store) payOwed(ctx context.Context, db *DB) {
 	var kept CompactionLevels
 	for owed := s.takeOwed(db); len(owed) > 0; owed = s.takeOwed(db) {
 		for _, lvl := range owed {
@@ -442,12 +472,58 @@ func (s *Store) pay(ctx context.Context, db *DB) {
 	}
 }
 
+func (s *Store) takeOwed(db *DB) CompactionLevels {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var owed CompactionLevels
+	for _, lvl := range append(slices.Clone(s.levels[1:]), s.SnapshotLevel()) {
+		if _, ok := s.owed[lvl.Level][db]; ok {
+			delete(s.owed[lvl.Level], db)
+			owed = append(owed, lvl)
+		}
+	}
+	return owed
+}
+
+func (s *Store) payLevelOwed(ctx context.Context, lvl *CompactionLevel) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.draining.Done():
+			return
+		case <-s.wakes[lvl.Level]:
+		}
+		s.mu.Lock()
+		owed := slices.Collect(maps.Keys(s.owed[lvl.Level]))
+		clear(s.owed[lvl.Level])
+		s.mu.Unlock()
+		for _, db := range owed {
+			db.mu.Lock()
+			life := db.ctx
+			db.mu.Unlock()
+			levelCtx, cancel := context.WithCancel(ctx)
+			stop := context.AfterFunc(life, cancel)
+			if s.payLevel(levelCtx, db, lvl) {
+				s.owe(db, lvl.Level)
+			} else {
+				s.pay(db)
+			}
+			stop()
+			cancel()
+		}
+	}
+}
+
 func (s *Store) payLevel(ctx context.Context, db *DB, lvl *CompactionLevel) (stillOwed bool) {
 	if !db.IsOpen() {
 		return false
 	}
+	if db.Replica.Pos().IsZero() {
+		return true
+	}
 	if lvl.Level != SnapshotLevel && db.BaseTXID == 0 {
-		if snapshotInfo, err := db.MaxLTXFileInfo(ctx, SnapshotLevel); err == nil && snapshotInfo.MaxTXID == 0 {
+		if snapshotInfo, err := db.MaxLTXFileInfo(ctx, SnapshotLevel); err == nil && snapshotInfo.MaxTXID == 0 && !chainStartsAtTheFirstTransaction(ctx, db) {
 			return true
 		}
 	}
@@ -481,6 +557,22 @@ func (s *Store) payLevel(ctx context.Context, db *DB, lvl *CompactionLevel) (sti
 		db.Logger.Warn("snapshot retention refused; the next snapshot retries it", "error", err)
 	default:
 		db.Logger.Error("retention enforcement failed; the next snapshot retries it", "error", err)
+	}
+	return false
+}
+
+func chainStartsAtTheFirstTransaction(ctx context.Context, db *DB) bool {
+	for _, level := range []int{1, 0} {
+		itr, err := db.Replica.Client.LTXFiles(ctx, level, 0, false)
+		if err != nil {
+			return false
+		}
+		found := itr.Next()
+		first := itr.Item()
+		_ = itr.Close()
+		if found {
+			return first.MinTXID == 1
+		}
 	}
 	return false
 }

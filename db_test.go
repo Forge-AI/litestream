@@ -1061,7 +1061,7 @@ func TestCompaction_PreservesLastTimestamp(t *testing.T) {
 	db.MonitorInterval = 0
 	db.ShutdownSyncTimeout = 0
 	replicaPath := filepath.Join(dir, "replica")
-	client := file.NewReplicaClient(replicaPath)
+	client := testingutil.FileClientThatCannotCopy{ReplicaClient: file.NewReplicaClient(replicaPath)}
 	db.Replica = litestream.NewReplicaWithClient(db, client)
 	db.Replica.MonitorEnabled = false
 	if err := db.Open(); err != nil {
