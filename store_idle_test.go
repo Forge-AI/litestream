@@ -364,8 +364,9 @@ func TestStore_ANewDatabaseUploadsItsFirstLevelZeroFileWhenAnotherDatabasesSyncW
 			t.Fatal(err)
 		}
 		dir := t.TempDir()
-		waking := registerCounted(t, store, dir, "waking")
-		fresh := registerCounted(t, store, dir, "fresh")
+		uploading := func(c *countedClient) ReplicaClient { return uploadingClient{c} }
+		waking := registerCountedThrough(t, store, dir, "waking", uploading)
+		fresh := registerCountedThrough(t, store, dir, "fresh", uploading)
 
 		time.Sleep(time.Second)
 		if _, err := fresh.app.Exec(`INSERT INTO t VALUES (0)`); err != nil {
@@ -405,8 +406,7 @@ func TestStore_ANewDatabaseThatUnregistersRightAfterItsFirstSyncHasASnapshotAndC
 			t.Fatal(err)
 		}
 		dir := t.TempDir()
-		copying := func(c *countedClient) ReplicaClient { return copyingClient{c} }
-		db := registerCountedThrough(t, store, dir, "db", copying)
+		db := registerCounted(t, store, dir, "db")
 
 		time.Sleep(time.Second)
 		db.write(t, store, 0)
@@ -424,7 +424,7 @@ func TestStore_ANewDatabaseThatUnregistersRightAfterItsFirstSyncHasASnapshotAndC
 			t.Fatal(err)
 		}
 
-		again := registerCountedThrough(t, store, dir, "db", copying)
+		again := registerCounted(t, store, dir, "db")
 		time.Sleep(time.Minute)
 		again.write(t, store, 1)
 		synctest.Wait()
@@ -506,8 +506,8 @@ func TestStore_TheFirstSyncCopyCostsEveryDatabaseTheSameAtAnyNAndLessThanUploadi
 		}
 		return costs
 	}
-	uploading := func(c *countedClient) ReplicaClient { return c }
-	copying := func(c *countedClient) ReplicaClient { return copyingClient{c} }
+	uploading := func(c *countedClient) ReplicaClient { return uploadingClient{c} }
+	copying := func(c *countedClient) ReplicaClient { return c }
 
 	for _, n := range []int{1, 100} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
@@ -789,9 +789,7 @@ func (c *countedClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 	return c.ReplicaClient.DeleteLTXFiles(ctx, a)
 }
 
-type copyingClient struct{ *countedClient }
-
-func (c copyingClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, level int) (*ltx.FileInfo, error) {
+func (c *countedClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, level int) (*ltx.FileInfo, error) {
 	c.copies.Add(1)
 	if err := c.call(); err != nil {
 		return nil, err
@@ -799,13 +797,15 @@ func (c copyingClient) CopyLTXFile(ctx context.Context, src *ltx.FileInfo, level
 	return c.ReplicaClient.(LTXCopier).CopyLTXFile(ctx, src, level)
 }
 
-type snapshotRefusingClient struct{ *countedClient }
+type uploadingClient struct{ ReplicaClient }
+
+type snapshotRefusingClient struct{ ReplicaClient }
 
 func (c snapshotRefusingClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
 	if level == SnapshotLevel {
 		return nil, refusal{}
 	}
-	return c.countedClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+	return c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
 }
 
 type refusal struct{}

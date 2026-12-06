@@ -50,6 +50,10 @@ type ReplicaClient interface {
 	SetLogger(logger *slog.Logger)
 }
 
+// ErrLTXCopyUnavailable is the answer of an LTXCopier whose credentials cannot
+// authorize a copy inside the bucket.
+var ErrLTXCopyUnavailable = errors.New("this client cannot copy inside the bucket")
+
 // LTXCopier copies an LTX file to another level inside the bucket, so its
 // bytes never pass through the client.
 type LTXCopier interface {

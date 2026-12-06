@@ -3905,6 +3905,9 @@ func (db *DB) copyFirstFileAsSnapshot(ctx context.Context, first *ltx.FileInfo) 
 		return nil
 	}
 	info, err := copier.CopyLTXFile(ctx, first, SnapshotLevel)
+	if errors.Is(err, ErrLTXCopyUnavailable) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("copy the first file as the snapshot: %w", err)
 	}
