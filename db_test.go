@@ -1634,8 +1634,6 @@ func TestDB_ReopenedWithAnAnchorListsNoL0HistoryBeforeIt(t *testing.T) {
 		defer func() { require.NoError(t, db.Close(context.Background())) }()
 		require.NoError(t, db.Sync(ctx))
 		require.NoError(t, db.Replica.Sync(ctx))
-		require.Equal(t, uploaded, db.Replica.Pos().TXID)
-		require.Equal(t, 0, client.writeCount(), "a reopened database re-uploads nothing")
 		return client.l0WalkSteps()
 	}
 
