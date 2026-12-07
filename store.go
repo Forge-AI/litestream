@@ -557,10 +557,10 @@ func (s *Store) SyncDB(ctx context.Context, path string, wait, checkpoint bool) 
 	var phase atomic.Value
 	phase.Store("is_open")
 	var deadline sync.Once
-	warn := func(msg string) {
+	warn := func(msg string, extra ...any) {
 		deadline.Do(func() {
 			holder := db.SyncDiagnostic()
-			db.Logger.Warn(msg,
+			db.Logger.Warn(msg, append([]any{
 				"path", path,
 				"request_phase", phase.Load().(string),
 				"wait", wait,
@@ -571,10 +571,11 @@ func (s *Store) SyncDB(ctx context.Context, path string, wait, checkpoint bool) 
 				"holder_reason", holder.Reason,
 				"holder_snapshotting", holder.Snapshotting,
 				"holder_elapsed_seconds", holder.ElapsedSeconds,
+				"holder_phase_seconds", holder.PhaseSeconds,
 				"holder_txid", holder.TXID,
 				"holder_wal_bytes", holder.WALSize,
 				"waiters", holder.ExecutorWaiterCount,
-				"wait_seconds", holder.ExecutorWaitSeconds)
+				"wait_seconds", holder.ExecutorWaitSeconds}, extra...)...)
 		})
 	}
 	warnDeadline := func() {
@@ -587,7 +588,7 @@ func (s *Store) SyncDB(ctx context.Context, path string, wait, checkpoint bool) 
 		stop()
 		warnDeadline()
 		if err != nil && errors.Is(context.Cause(ctx), ErrStalled) {
-			warn("database sync moved no bytes for its stall window")
+			warn("database sync moved no bytes for its stall window", "holder_stack", db.holderStack())
 		}
 	}()
 

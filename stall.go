@@ -3,7 +3,11 @@ package litestream
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"runtime"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -66,4 +70,36 @@ func (m movingFile) ReadAt(p []byte, off int64) (int, error) {
 
 func (m movingFile) Seek(offset int64, whence int) (int64, error) {
 	return m.f.Seek(offset, whence)
+}
+
+func goroutineID() uint64 {
+	var buf [64]byte
+	id, _, _ := strings.Cut(strings.TrimPrefix(string(buf[:runtime.Stack(buf[:], false)]), "goroutine "), " ")
+	parsed, _ := strconv.ParseUint(id, 10, 64)
+	return parsed
+}
+
+func (db *DB) holderStack() string {
+	db.syncDiag.RLock()
+	active, goroutine := db.syncDiag.active, db.syncDiag.goroutine
+	db.syncDiag.RUnlock()
+	if !active {
+		return ""
+	}
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	prefix := fmt.Sprintf("goroutine %d [", goroutine)
+	for _, stack := range strings.Split(string(buf), "\n\n") {
+		if strings.HasPrefix(stack, prefix) {
+			return stack
+		}
+	}
+	return ""
 }
