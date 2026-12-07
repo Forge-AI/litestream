@@ -50,6 +50,7 @@ type listCountingClient struct {
 	n       int
 	levels  []int
 	l0Steps int
+	writes  int
 }
 
 type countingFileIterator struct {
@@ -87,6 +88,19 @@ func (c *listCountingClient) LTXFiles(ctx context.Context, level int, seek ltx.T
 	}, nil
 }
 
+func (c *listCountingClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, rd io.Reader) (*ltx.FileInfo, error) {
+	c.mu.Lock()
+	c.writes++
+	c.mu.Unlock()
+	return c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, rd)
+}
+
+func (c *listCountingClient) writeCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writes
+}
+
 func (c *listCountingClient) listCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -113,6 +127,7 @@ func (c *listCountingClient) reset() {
 	c.n = 0
 	c.levels = nil
 	c.l0Steps = 0
+	c.writes = 0
 }
 
 func TestDB_Path(t *testing.T) {
@@ -1443,6 +1458,72 @@ func TestDB_EnforceL0RetentionByTime_RetentionDisabledSkipsListing(t *testing.T)
 	require.True(t, os.IsNotExist(err))
 	_, err = os.Stat(db.LTXPath(0, 4, 4))
 	require.NoError(t, err)
+}
+
+func TestReplica_ReopenedPositionListsOnlyFromOldestLocalL0(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	fileClient := file.NewReplicaClient(filepath.Join(dir, "replica"))
+	client := &listCountingClient{ReplicaClient: fileClient}
+	db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.RetentionEnabled = false
+	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	require.NoError(t, db.Open())
+	sqldb := testingutil.MustOpenSQLDB(t, db.Path())
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	_, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INT);`)
+	require.NoError(t, err)
+	require.NoError(t, db.Sync(ctx))
+	for i := range 9 {
+		_, err := sqldb.ExecContext(ctx, `INSERT INTO t (id) VALUES (?)`, i)
+		require.NoError(t, err)
+		require.NoError(t, db.Sync(ctx))
+	}
+	require.NoError(t, db.Replica.Sync(ctx))
+	uploaded := db.Replica.Pos().TXID
+	require.Equal(t, ltx.TXID(10), uploaded)
+
+	reopen := func(name string, wantLevels []int, wantL0Steps int) {
+		t.Helper()
+		db.Replica.SetPos(ltx.Pos{})
+		client.reset()
+		require.NoError(t, db.Replica.Sync(ctx), name)
+		require.Equal(t, uploaded, db.Replica.Pos().TXID, name)
+		require.Equal(t, 0, client.writeCount(), "%s: a reopened replica re-uploads nothing", name)
+		require.Equal(t, wantLevels, client.listedLevels(), name)
+		require.Equal(t, wantL0Steps, client.l0WalkSteps(), name)
+	}
+
+	reopen("local L0 from 1 has nothing to seek past", []int{0}, 10)
+
+	for txID := ltx.TXID(1); txID <= 6; txID++ {
+		require.NoError(t, os.Remove(db.LTXPath(0, txID, txID)))
+	}
+	reopen("local L0 from 7 lists remote 6 through 10", []int{0}, 5)
+
+	require.NoError(t, os.Remove(fileClient.LTXFilePath(0, 8, 8)))
+	reopen("an interior remote gap still reaches the remote max", []int{0}, 4)
+
+	require.NoError(t, os.Remove(fileClient.LTXFilePath(0, 6, 6)))
+	reopen("a missing remote anchor falls back to the full listing", []int{0, 0}, 1+8)
+
+	ents, err := os.ReadDir(db.LTXLevelDir(0))
+	require.NoError(t, err)
+	for _, ent := range ents {
+		require.NoError(t, os.Remove(filepath.Join(db.LTXLevelDir(0), ent.Name())))
+	}
+	db.Replica.SetPos(ltx.Pos{})
+	client.reset()
+	status, err := db.SyncStatus(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uploaded, status.RemoteTXID, "empty local L0 falls back to the full listing")
+	require.Equal(t, []int{0}, client.listedLevels())
+	require.Equal(t, 8, client.l0WalkSteps())
+	db.Replica.SetPos(ltx.Pos{TXID: uploaded})
 }
 
 func TestDB_EnforceL0RetentionByTime_CachedL1StopsEarlyAndRespectsPos(t *testing.T) {
