@@ -546,14 +546,16 @@ func (s *Server) handleHold(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "database not found", nil)
 		return
 	}
-	if !db.IsOpen() {
-		writeJSONError(w, http.StatusConflict, fmt.Sprintf("%s: %s", ErrDatabaseNotOpen, expandedPath), nil)
-		return
-	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	defer context.AfterFunc(s.ctx, cancel)()
-	switch err := db.compactor.Hold(ctx, req.Name, req.Hold); {
+	opCtx, done, ok := db.admit(ctx)
+	if !ok {
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("%s: %s", ErrDatabaseNotOpen, expandedPath), nil)
+		return
+	}
+	defer done()
+	switch err := db.compactor.Hold(opCtx, req.Name, req.Hold); {
 	case err == nil:
 		writeJSON(w, http.StatusOK, HoldResponse{Status: "held", Path: expandedPath, Name: req.Name})
 	case errors.Is(err, ErrHeldFileGone):
