@@ -1626,7 +1626,8 @@ func TestDB_ReopenedWithAnAnchorListsNoL0HistoryBeforeIt(t *testing.T) {
 		require.NoError(t, old.Replica.Sync(ctx))
 		uploaded := old.Replica.Pos().TXID
 		require.Equal(t, ltx.TXID(history+1), uploaded)
-		testingutil.MustCloseDBs(t, old, sqldb)
+		require.NoError(t, old.Close(context.Background()))
+		require.NoError(t, sqldb.Close())
 
 		client.reset()
 		db := open(uploaded)
