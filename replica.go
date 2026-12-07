@@ -343,9 +343,14 @@ func (r *Replica) raiseCachedL0Max(info *ltx.FileInfo) {
 }
 
 func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, err error) {
-	info, err := r.MaxLTXFileInfo(ctx, 0)
+	info, err := r.maxL0FileInfoFromOldestLocalL0(ctx)
 	if err != nil {
-		return pos, fmt.Errorf("max ltx file: %w", err)
+		return pos, fmt.Errorf("max ltx file from local l0: %w", err)
+	}
+	if info.MaxTXID == 0 {
+		if info, err = r.MaxLTXFileInfo(ctx, 0); err != nil {
+			return pos, fmt.Errorf("max ltx file: %w", err)
+		}
 	}
 	if info.MaxTXID == 0 {
 		if info, err = r.maxRestorableLTXFileInfo(ctx); err != nil {
@@ -353,6 +358,41 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, err error) {
 		}
 	}
 	return ltx.Pos{TXID: max(info.MaxTXID, r.db.BaseTXID)}, nil
+}
+
+func (r *Replica) maxL0FileInfoFromOldestLocalL0(ctx context.Context) (ltx.FileInfo, error) {
+	ents, err := os.ReadDir(r.db.LTXLevelDir(0))
+	if os.IsNotExist(err) {
+		return ltx.FileInfo{}, nil
+	} else if err != nil {
+		return ltx.FileInfo{}, err
+	}
+	var oldest ltx.TXID
+	for _, ent := range ents {
+		if lo, _, err := ltx.ParseFilename(ent.Name()); err == nil && (oldest == 0 || lo < oldest) {
+			oldest = lo
+		}
+	}
+	if oldest < 2 {
+		return ltx.FileInfo{}, nil
+	}
+	seek := oldest - 1
+	itr, err := r.Client.LTXFiles(ctx, 0, seek, false)
+	if err != nil {
+		return ltx.FileInfo{}, err
+	}
+	defer itr.Close()
+	var info ltx.FileInfo
+	for itr.Next() {
+		item := itr.Item()
+		if info.MaxTXID == 0 && item.MinTXID != seek {
+			return ltx.FileInfo{}, itr.Close()
+		}
+		if item.MaxTXID > info.MaxTXID {
+			info = *item
+		}
+	}
+	return info, itr.Close()
 }
 
 func (r *Replica) maxRestorableLTXFileInfo(ctx context.Context) (ltx.FileInfo, error) {
