@@ -424,22 +424,22 @@ func (s *Store) takeOwed(db *DB) CompactionLevels {
 }
 
 func (s *Store) pay(ctx context.Context, db *DB) {
-	if !s.CompactionMonitorEnabled {
-		return
-	}
 	db.paying.Lock()
 	defer db.paying.Unlock()
-	var kept CompactionLevels
-	for owed := s.takeOwed(db); len(owed) > 0; owed = s.takeOwed(db) {
-		for _, lvl := range owed {
-			if s.payLevel(ctx, db, lvl) {
-				kept = append(kept, lvl)
+	if s.CompactionMonitorEnabled {
+		var kept CompactionLevels
+		for owed := s.takeOwed(db); len(owed) > 0; owed = s.takeOwed(db) {
+			for _, lvl := range owed {
+				if s.payLevel(ctx, db, lvl) {
+					kept = append(kept, lvl)
+				}
 			}
 		}
+		for _, lvl := range kept {
+			s.owe(db, lvl.Level)
+		}
 	}
-	for _, lvl := range kept {
-		s.owe(db, lvl.Level)
-	}
+	db.payPageMap(ctx)
 }
 
 func (s *Store) payLevel(ctx context.Context, db *DB, lvl *CompactionLevel) (stillOwed bool) {
