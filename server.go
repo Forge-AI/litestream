@@ -670,6 +670,7 @@ type RegisterDatabaseRequest struct {
 	HandoverTXID         uint64 `json:"handover_txid,omitempty"`
 	HandoverWAL          WALEnd `json:"handover_wal"`
 	BaseTXID             uint64 `json:"base_txid,omitempty"`
+	ReplicatedTXID       uint64 `json:"replicated_txid,omitempty"`
 	MonitorIntervalMS    int64  `json:"monitor_interval_ms,omitempty"`
 	SyncIntervalMS       int64  `json:"sync_interval_ms,omitempty"`
 	CheckpointIntervalMS int64  `json:"checkpoint_interval_ms,omitempty"`
@@ -688,6 +689,7 @@ type RegisterDrivenRequest struct {
 	HandoverTXID     uint64 `json:"handover_txid,omitempty"`
 	HandoverWAL      WALEnd `json:"handover_wal"`
 	BaseTXID         uint64 `json:"base_txid,omitempty"`
+	ReplicatedTXID   uint64 `json:"replicated_txid,omitempty"`
 	Retention        *bool  `json:"retention,omitempty"`
 	AutoRecover      bool   `json:"auto_recover,omitempty"`
 	TruncatePageN    int    `json:"truncate_page_n,omitempty"`
@@ -777,6 +779,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	replica := NewReplica(db)
 	replica.Client = client
 	replica.HeadKey = req.Head
+	replica.LastUploadedTXID = ltx.TXID(req.ReplicatedTXID)
 	if req.SyncIntervalMS > 0 {
 		replica.SyncInterval = time.Duration(req.SyncIntervalMS) * time.Millisecond
 	}
@@ -874,6 +877,7 @@ func (s *Server) handleRegisterDriven(w http.ResponseWriter, r *http.Request) {
 	replica.Client = client
 	replica.AutoRecoverEnabled = req.AutoRecover
 	replica.HeadKey = req.Head
+	replica.LastUploadedTXID = ltx.TXID(req.ReplicatedTXID)
 	db.Replica = replica
 
 	held, err := s.store.RegisterDB(db)

@@ -1526,6 +1526,76 @@ func TestReplica_ReopenedPositionListsOnlyFromOldestLocalL0(t *testing.T) {
 	db.Replica.SetPos(ltx.Pos{TXID: uploaded})
 }
 
+func TestReplica_HandedOverPositionListsFromTheLastUpload(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	fileClient := file.NewReplicaClient(filepath.Join(dir, "replica"))
+	client := &listCountingClient{ReplicaClient: fileClient}
+	db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.RetentionEnabled = false
+	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	require.NoError(t, db.Open())
+	sqldb := testingutil.MustOpenSQLDB(t, db.Path())
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	_, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INT);`)
+	require.NoError(t, err)
+	require.NoError(t, db.Sync(ctx))
+	for i := range 9 {
+		_, err := sqldb.ExecContext(ctx, `INSERT INTO t (id) VALUES (?)`, i)
+		require.NoError(t, err)
+		require.NoError(t, db.Sync(ctx))
+	}
+	require.NoError(t, db.Replica.Sync(ctx))
+	uploaded := db.Replica.Pos().TXID
+	require.Equal(t, ltx.TXID(10), uploaded)
+
+	reopen := func(name string, lastUploaded ltx.TXID, wantLevels []int, wantL0Steps int) {
+		t.Helper()
+		db.Replica.LastUploadedTXID = lastUploaded
+		db.Replica.SetPos(ltx.Pos{})
+		client.reset()
+		require.NoError(t, db.Replica.Sync(ctx), name)
+		require.Equal(t, uploaded, db.Replica.Pos().TXID, name)
+		require.Equal(t, 0, client.writeCount(), "%s: a handed-over replica re-uploads nothing", name)
+		require.Equal(t, wantLevels, client.listedLevels(), name)
+		require.Equal(t, wantL0Steps, client.l0WalkSteps(), name)
+	}
+
+	reopen("an anchor hit lists remote 8 through 10", 8, []int{0}, 3)
+	reopen("an anchor ahead of the remote falls back to the full listing", 12, []int{0, 0}, 10)
+	reopen("no last upload lists L0 once in full", 0, []int{0}, 10)
+
+	require.NoError(t, os.Remove(fileClient.LTXFilePath(0, 8, 8)))
+	reopen("a missing anchor falls back to the full listing", 8, []int{0, 0}, 1+9)
+
+	for txID := ltx.TXID(1); txID <= 6; txID++ {
+		require.NoError(t, os.Remove(db.LTXPath(0, txID, txID)))
+	}
+	reopen("a missing anchor falls back to the oldest local L0 first", 8, []int{0, 0}, 1+4)
+
+	for i := range 2 {
+		_, err := sqldb.ExecContext(ctx, `INSERT INTO t (id) VALUES (?)`, 100+i)
+		require.NoError(t, err)
+		require.NoError(t, db.Sync(ctx))
+	}
+	db.Replica.LastUploadedTXID = uploaded
+	db.Replica.SetPos(ltx.Pos{})
+	client.reset()
+	require.NoError(t, db.Replica.Sync(ctx))
+	require.Equal(t, ltx.TXID(12), db.Replica.Pos().TXID)
+	require.Equal(t, 2, client.writeCount(), "a handed-over replica uploads exactly the pending 11 and 12")
+	require.Equal(t, []int{0}, client.listedLevels())
+	require.Equal(t, 1, client.l0WalkSteps())
+	for txID := ltx.TXID(11); txID <= 12; txID++ {
+		_, err := os.Stat(fileClient.LTXFilePath(0, txID, txID))
+		require.NoError(t, err, "expected remote L0 %s uploaded", txID)
+	}
+}
+
 func TestDB_EnforceL0RetentionByTime_CachedL1StopsEarlyAndRespectsPos(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
