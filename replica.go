@@ -277,7 +277,7 @@ func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID
 
 	if level == 0 {
 		r.raiseCachedL0Max(info)
-		r.db.owePageMap(info)
+		r.db.owePageMap(r.Client, info)
 	}
 	r.Logger().Debug("ltx file uploaded",
 		"level", info.Level,
@@ -315,7 +315,7 @@ func (r *Replica) uploadFullSnapshot(ctx context.Context, minTXID ltx.TXID) (ltx
 		return 0, fmt.Errorf("write full snapshot: %w", err)
 	}
 	r.raiseCachedL0Max(info)
-	r.db.owePageMap(info)
+	r.db.owePageMap(r.Client, info)
 	r.db.pendingFullSnapshots.Range(func(txID, _ any) bool {
 		if txID.(ltx.TXID) <= pos.TXID {
 			r.db.pendingFullSnapshots.Delete(txID)

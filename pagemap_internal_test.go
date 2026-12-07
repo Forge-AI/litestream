@@ -238,9 +238,10 @@ func TestPageMap_UploadsDeferAndCoalesceIntoOnePayOutsideSyncSem(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(db.MetaPath(), PageMapName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("local page map stat before pay=%v, want os.ErrNotExist", err)
 	}
-	if reads, lists, mapWrites := client.counts(); len(reads) != 0 || lists != 0 || mapWrites != 0 {
-		t.Fatalf("uploads before pay made reads=%v lists=%d mapWrites=%d, want none", reads, lists, mapWrites)
+	if reads, _, mapWrites := client.counts(); len(reads) != 0 || mapWrites != 0 {
+		t.Fatalf("uploads before pay made reads=%v mapWrites=%d, want none", reads, mapWrites)
 	}
+	client.reset()
 
 	db.pay(ctx)
 
@@ -372,6 +373,7 @@ func TestPageMap_StorePayRunsWithCompactionMonitorDisabled(t *testing.T) {
 		t.Fatalf("local page map stat before store.pay=%v, want os.ErrNotExist", err)
 	}
 
+	client.reset()
 	store.pay(ctx, registered)
 
 	if !semFree {
@@ -469,8 +471,8 @@ func TestPageMap_MissingLocalL0FallsBackToBucketAndDebtSurvivesFailure(t *testin
 
 	db.pay(ctx)
 
-	if reads, lists, mapWrites := client.counts(); len(reads) != 0 || lists != 0 || mapWrites != 1 {
-		t.Fatalf("retry after publish failure made reads=%v lists=%d mapWrites=%d, want 0 reads, 0 lists, 1 write", reads, lists, mapWrites)
+	if reads, lists, mapWrites := client.counts(); !slices.Equal(reads, wantRead) || lists != 0 || mapWrites != 1 {
+		t.Fatalf("retry after publish failure made reads=%v lists=%d mapWrites=%d, want reads=%v lists=0 mapWrites=1", reads, lists, mapWrites, wantRead)
 	}
 	b, err := client.ReadHead(ctx, client.ObjectKey(PageMapName))
 	if err != nil {

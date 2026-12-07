@@ -259,8 +259,8 @@ type pageMapState struct {
 	retired  bool
 }
 
-func (db *DB) owePageMap(info *ltx.FileInfo) {
-	if _, ok := db.Replica.Client.(PageMapClient); !ok {
+func (db *DB) owePageMap(client ReplicaClient, info *ltx.FileInfo) {
+	if _, ok := client.(PageMapClient); !ok {
 		return
 	}
 	db.pageMapDebt.Lock()
