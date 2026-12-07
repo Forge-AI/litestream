@@ -1596,6 +1596,52 @@ func TestReplica_HandedOverPositionListsFromTheLastUpload(t *testing.T) {
 	}
 }
 
+func TestDB_ReopenedWithAnAnchorListsNoL0HistoryBeforeIt(t *testing.T) {
+	reopenedL0Steps := func(t *testing.T, history int) int {
+		ctx := t.Context()
+		dir := t.TempDir()
+		client := &listCountingClient{ReplicaClient: file.NewReplicaClient(filepath.Join(dir, "replica"))}
+		open := func(lastUploaded ltx.TXID) *litestream.DB {
+			db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+			db.MonitorInterval = 0
+			db.ShutdownSyncTimeout = 0
+			db.RetentionEnabled = false
+			db.Replica = litestream.NewReplicaWithClient(db, client)
+			db.Replica.MonitorEnabled = false
+			db.Replica.LastUploadedTXID = lastUploaded
+			require.NoError(t, db.Open())
+			return db
+		}
+
+		old := open(0)
+		sqldb := testingutil.MustOpenSQLDB(t, old.Path())
+		_, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INT);`)
+		require.NoError(t, err)
+		require.NoError(t, old.Sync(ctx))
+		for i := range history {
+			_, err := sqldb.ExecContext(ctx, `INSERT INTO t (id) VALUES (?)`, i)
+			require.NoError(t, err)
+			require.NoError(t, old.Sync(ctx))
+		}
+		require.NoError(t, old.Replica.Sync(ctx))
+		uploaded := old.Replica.Pos().TXID
+		require.Equal(t, ltx.TXID(history+1), uploaded)
+		testingutil.MustCloseDBs(t, old, sqldb)
+
+		client.reset()
+		db := open(uploaded)
+		defer func() { require.NoError(t, db.Close(context.Background())) }()
+		require.NoError(t, db.Sync(ctx))
+		require.NoError(t, db.Replica.Sync(ctx))
+		require.Equal(t, uploaded, db.Replica.Pos().TXID)
+		require.Equal(t, 0, client.writeCount(), "a reopened database re-uploads nothing")
+		return client.l0WalkSteps()
+	}
+
+	require.Equal(t, reopenedL0Steps(t, 4), reopenedL0Steps(t, 24),
+		"L0 history before the anchor must add no listing work to init or the first sync")
+}
+
 func TestDB_EnforceL0RetentionByTime_CachedL1StopsEarlyAndRespectsPos(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
