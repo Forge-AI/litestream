@@ -119,6 +119,7 @@ type DB struct {
 	owe         func(level int)
 	pay         func(ctx context.Context)
 	paying      sync.Mutex
+	closing     bool
 	pageMap     pageMapState
 	pageMapDebt struct {
 		sync.Mutex
@@ -488,6 +489,11 @@ func NewDB(path string) *DB {
 	db.openLTXFile = defaultOpenLTXFile
 	db.owe = func(int) {}
 	db.pay = func(ctx context.Context) {
+		ctx, done, ok := db.admit(ctx)
+		if !ok {
+			return
+		}
+		defer done()
 		db.paying.Lock()
 		defer db.paying.Unlock()
 		db.payPageMap(ctx)
@@ -1116,6 +1122,7 @@ func (db *DB) Open() (err error) {
 	}
 	// Recreate context for fresh start (handles reopen after close)
 	db.ctx, db.cancel = context.WithCancel(context.Background())
+	db.closing = false
 	db.mu.Unlock()
 
 	// Close deletes the per-database series, so recreate them.
@@ -1159,11 +1166,30 @@ func (db *DB) Open() (err error) {
 	return nil
 }
 
+func (db *DB) admit(ctx context.Context) (context.Context, func(), bool) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if !db.opened || db.closing {
+		return nil, nil, false
+	}
+	db.wg.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(db.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+		db.wg.Done()
+	}, true
+}
+
 // Close flushes outstanding WAL writes to replicas, releases the read lock,
 // and closes the database. If Done is set, closing it interrupts the shutdown
 // sync retry loop and cancels any in-flight sync attempt.
 func (db *DB) Close(ctx context.Context) (err error) {
 	db.cancel()
+	db.mu.Lock()
+	db.closing = true
+	db.mu.Unlock()
 	db.wg.Wait()
 
 	// Acquire without honoring caller cancellation: the cleanup below
@@ -3886,6 +3912,13 @@ func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) 
 // Callers that want to skip duplicates check first, as Store.CompactDB does.
 func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 	started := time.Now()
+	ctx, done, ok := db.admit(ctx)
+	if !ok {
+		db.Logger.Warn("level snapshot failed", "elapsed_ms", time.Since(started).Milliseconds(), "error", ErrDatabaseNotOpen.Error())
+		return nil, ErrDatabaseNotOpen
+	}
+	defer done()
+
 	pos, r, err := db.SnapshotReader(ctx)
 	if err != nil {
 		db.Logger.Warn("level snapshot failed", "elapsed_ms", time.Since(started).Milliseconds(), "error", err.Error())

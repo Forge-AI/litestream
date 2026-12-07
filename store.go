@@ -424,6 +424,11 @@ func (s *Store) takeOwed(db *DB) CompactionLevels {
 }
 
 func (s *Store) pay(ctx context.Context, db *DB) {
+	ctx, done, ok := db.admit(ctx)
+	if !ok {
+		return
+	}
+	defer done()
 	db.paying.Lock()
 	defer db.paying.Unlock()
 	if s.CompactionMonitorEnabled {
@@ -586,9 +591,11 @@ func (s *Store) SyncDB(ctx context.Context, path string, wait, checkpoint bool) 
 		}
 	}()
 
-	if !db.IsOpen() {
+	opCtx, done, ok := db.admit(ctx)
+	if !ok {
 		return SyncDBResult{}, fmt.Errorf("%w: %s", ErrDatabaseNotOpen, path)
 	}
+	defer done()
 
 	phase.Store("read_position_before")
 	_, beforeTXID, err := db.MaxLTX()
@@ -600,17 +607,17 @@ func (s *Store) SyncDB(ctx context.Context, path string, wait, checkpoint bool) 
 	switch {
 	case checkpoint:
 		phase.Store("checkpoint")
-		if err := db.CheckpointOutlivingCaller(ctx, CheckpointModePassive); err != nil && !isSQLiteBusyError(err) {
+		if err := db.CheckpointOutlivingCaller(opCtx, CheckpointModePassive); err != nil && !isSQLiteBusyError(err) {
 			return SyncDBResult{}, fmt.Errorf("checkpoint database: %w", err)
 		}
 	case wait:
 		phase.Store("sync_and_wait")
-		if afterTXID, err = db.syncAndWait(ctx, func(stage string) { phase.Store(stage) }); err != nil {
+		if afterTXID, err = db.syncAndWait(opCtx, func(stage string) { phase.Store(stage) }); err != nil {
 			return SyncDBResult{}, fmt.Errorf("sync database: %w", err)
 		}
 	default:
 		phase.Store("sync")
-		if err := db.Sync(ctx); err != nil {
+		if err := db.Sync(opCtx); err != nil {
 			return SyncDBResult{}, fmt.Errorf("sync database: %w", err)
 		}
 	}
@@ -946,12 +953,20 @@ func (s *Store) CompactDB(ctx context.Context, db *DB, lvl *CompactionLevel) (*l
 func (s *Store) compactedIn(db *DB, level int, interval time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.compacted[level][db] = interval
+	if compacted, ok := s.compacted[level]; ok && db.registered {
+		compacted[db] = interval
+	}
 }
 
 // EnforceSnapshotRetention removes old snapshots by timestamp and then
 // cleans up all lower levels based on minimum snapshot TXID.
 func (s *Store) EnforceSnapshotRetention(ctx context.Context, db *DB) error {
+	ctx, done, ok := db.admit(ctx)
+	if !ok {
+		return ErrDatabaseNotOpen
+	}
+	defer done()
+
 	// Enforce retention for the snapshot level.
 	minSnapshotTXID, err := db.EnforceSnapshotRetention(ctx, time.Now().Add(-s.SnapshotRetention))
 	if err != nil {
