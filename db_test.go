@@ -46,15 +46,45 @@ func (c *snapshotCountingClient) writeCount() int {
 
 type listCountingClient struct {
 	litestream.ReplicaClient
-	mu sync.Mutex
-	n  int
+	mu      sync.Mutex
+	n       int
+	levels  []int
+	l0Steps int
+}
+
+type countingFileIterator struct {
+	ltx.FileIterator
+	onNext func()
+}
+
+func (itr *countingFileIterator) Next() bool {
+	if !itr.FileIterator.Next() {
+		return false
+	}
+	itr.onNext()
+	return true
 }
 
 func (c *listCountingClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
 	c.mu.Lock()
 	c.n++
+	c.levels = append(c.levels, level)
 	c.mu.Unlock()
-	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+	itr, err := c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+	if err != nil {
+		return nil, err
+	}
+	if level != 0 {
+		return itr, nil
+	}
+	return &countingFileIterator{
+		FileIterator: itr,
+		onNext: func() {
+			c.mu.Lock()
+			c.l0Steps++
+			c.mu.Unlock()
+		},
+	}, nil
 }
 
 func (c *listCountingClient) listCount() int {
@@ -63,10 +93,26 @@ func (c *listCountingClient) listCount() int {
 	return c.n
 }
 
+func (c *listCountingClient) listedLevels() []int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]int, len(c.levels))
+	copy(out, c.levels)
+	return out
+}
+
+func (c *listCountingClient) l0WalkSteps() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.l0Steps
+}
+
 func (c *listCountingClient) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.n = 0
+	c.levels = nil
+	c.l0Steps = 0
 }
 
 func TestDB_Path(t *testing.T) {
@@ -1301,18 +1347,164 @@ func TestDB_EnforceL0RetentionByTime_IdleSkipsListing(t *testing.T) {
 	if _, err := db.Compact(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
-	require.Equal(t, 2, retentionLists(), "files still too recent")
-	require.Equal(t, 2, retentionLists(), "an idle database with files still aging")
+	require.Equal(t, 1, retentionLists(), "files still too recent")
+	require.Equal(t, 1, retentionLists(), "an idle database with files still aging")
 
 	db.L0Retention = time.Nanosecond
 	time.Sleep(10 * time.Millisecond)
-	require.Equal(t, 2, retentionLists(), "aged files")
+	require.Equal(t, 1, retentionLists(), "aged files")
 	require.Equal(t, 0, retentionLists(), "an idle settled database")
 
 	write(`INSERT INTO t (id) VALUES (2)`)
 	time.Sleep(10 * time.Millisecond)
-	require.Equal(t, 2, retentionLists(), "a new L0 file")
+	require.Equal(t, 1, retentionLists(), "a new L0 file")
 	require.Equal(t, 0, retentionLists(), "idle again")
+}
+
+func TestDB_EnforceL0RetentionByTime_RetentionDisabledSkipsListing(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	fileClient := file.NewReplicaClient(filepath.Join(dir, "replica"))
+	client := &listCountingClient{ReplicaClient: fileClient}
+	db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.RetentionEnabled = false
+	db.L0Retention = time.Hour
+	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	require.NoError(t, db.Open())
+	sqldb := testingutil.MustOpenSQLDB(t, db.Path())
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	write := func(query string) {
+		t.Helper()
+		_, err := sqldb.ExecContext(ctx, query)
+		require.NoError(t, err)
+		require.NoError(t, db.Sync(ctx))
+		require.NoError(t, db.Replica.Sync(ctx))
+	}
+
+	write(`CREATE TABLE t (id INT);`)
+	write(`INSERT INTO t (id) VALUES (1)`)
+	write(`INSERT INTO t (id) VALUES (2)`)
+	write(`INSERT INTO t (id) VALUES (3)`)
+	require.Equal(t, ltx.TXID(4), db.Replica.Pos().TXID)
+
+	_, err := db.Compact(ctx, 1)
+	require.NoError(t, err)
+
+	oldTime := time.Now().Add(-2 * time.Hour)
+	for txID := ltx.TXID(1); txID <= 4; txID++ {
+		localPath := db.LTXPath(0, txID, txID)
+		if _, err := os.Stat(localPath); os.IsNotExist(err) {
+			data, err := os.ReadFile(fileClient.LTXFilePath(0, txID, txID))
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(localPath, data, 0o600))
+		}
+		require.NoError(t, os.Chtimes(localPath, oldTime, oldTime))
+	}
+
+	db.Replica.SetPos(ltx.Pos{TXID: 2})
+	db.L0Retention = time.Minute
+	client.reset()
+	require.NoError(t, db.EnforceL0RetentionByTime(ctx))
+	require.Equal(t, 0, client.listCount())
+
+	for _, txID := range []ltx.TXID{1, 2} {
+		_, err := os.Stat(db.LTXPath(0, txID, txID))
+		require.True(t, os.IsNotExist(err), "expected covered local L0 %s removed", txID)
+	}
+	for _, txID := range []ltx.TXID{3, 4} {
+		_, err := os.Stat(db.LTXPath(0, txID, txID))
+		require.NoError(t, err, "expected local L0 %s above Replica.Pos kept", txID)
+	}
+	for txID := ltx.TXID(1); txID <= 4; txID++ {
+		_, err := os.Stat(fileClient.LTXFilePath(0, txID, txID))
+		require.NoError(t, err, "expected remote L0 %s kept", txID)
+	}
+
+	now := time.Now()
+	require.NoError(t, os.Chtimes(db.LTXPath(0, 3, 3), now, now))
+	db.Replica.SetPos(ltx.Pos{TXID: 4})
+	client.reset()
+	require.NoError(t, db.EnforceL0RetentionByTime(ctx))
+	require.Equal(t, 0, client.listCount())
+	_, err = os.Stat(db.LTXPath(0, 3, 3))
+	require.NoError(t, err)
+	_, err = os.Stat(db.LTXPath(0, 4, 4))
+	require.NoError(t, err)
+
+	require.NoError(t, os.Chtimes(db.LTXPath(0, 3, 3), oldTime, oldTime))
+	client.reset()
+	require.NoError(t, db.EnforceL0RetentionByTime(ctx))
+	require.Equal(t, 0, client.listCount())
+	_, err = os.Stat(db.LTXPath(0, 3, 3))
+	require.True(t, os.IsNotExist(err))
+	_, err = os.Stat(db.LTXPath(0, 4, 4))
+	require.NoError(t, err)
+}
+
+func TestDB_EnforceL0RetentionByTime_CachedL1StopsEarlyAndRespectsPos(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	fileClient := file.NewReplicaClient(filepath.Join(dir, "replica"))
+	client := &listCountingClient{ReplicaClient: fileClient}
+	db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.L0Retention = time.Hour
+	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	require.NoError(t, db.Open())
+	sqldb := testingutil.MustOpenSQLDB(t, db.Path())
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	write := func(query string) {
+		t.Helper()
+		_, err := sqldb.ExecContext(ctx, query)
+		require.NoError(t, err)
+		require.NoError(t, db.Sync(ctx))
+		require.NoError(t, db.Replica.Sync(ctx))
+	}
+
+	write(`CREATE TABLE t (id INT);`)
+	write(`INSERT INTO t (id) VALUES (1)`)
+	write(`INSERT INTO t (id) VALUES (2)`)
+	write(`INSERT INTO t (id) VALUES (3)`)
+	require.Equal(t, ltx.TXID(4), db.Replica.Pos().TXID)
+
+	_, err := db.Compact(ctx, 1)
+	require.NoError(t, err)
+
+	oldTime := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chtimes(fileClient.LTXFilePath(0, 1, 1), oldTime, oldTime))
+	db.L0Retention = time.Minute
+	client.reset()
+	require.NoError(t, db.EnforceL0RetentionByTime(ctx))
+	require.Equal(t, []int{0}, client.listedLevels())
+	require.Equal(t, 2, client.l0WalkSteps())
+	_, err = os.Stat(fileClient.LTXFilePath(0, 1, 1))
+	require.True(t, os.IsNotExist(err))
+	for txID := ltx.TXID(2); txID <= 4; txID++ {
+		_, err := os.Stat(fileClient.LTXFilePath(0, txID, txID))
+		require.NoError(t, err)
+	}
+
+	for txID := ltx.TXID(2); txID <= 4; txID++ {
+		require.NoError(t, os.Chtimes(fileClient.LTXFilePath(0, txID, txID), oldTime, oldTime))
+	}
+	db.Replica.SetPos(ltx.Pos{TXID: 2})
+	client.reset()
+	require.NoError(t, db.EnforceL0RetentionByTime(ctx))
+	require.Equal(t, []int{0}, client.listedLevels())
+	_, err = os.Stat(fileClient.LTXFilePath(0, 2, 2))
+	require.True(t, os.IsNotExist(err))
+	for _, txID := range []ltx.TXID{3, 4} {
+		_, err := os.Stat(fileClient.LTXFilePath(0, txID, txID))
+		require.NoError(t, err, "expected remote L0 %s above Replica.Pos kept", txID)
+	}
+	db.Replica.SetPos(ltx.Pos{TXID: 4})
 }
 
 func TestDB_EnforceL0RetentionByTime(t *testing.T) {

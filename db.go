@@ -116,10 +116,14 @@ type DB struct {
 	// inject filesystem errors such as ENOSPC.
 	openLTXFile func(name string, flag int, perm os.FileMode) (ltxStagingFile, error)
 
-	owe        func(level int)
-	pay        func(ctx context.Context)
-	paying     sync.Mutex
-	pageMap    pageMapState
+	owe         func(level int)
+	pay         func(ctx context.Context)
+	paying      sync.Mutex
+	pageMap     pageMapState
+	pageMapDebt struct {
+		sync.Mutex
+		uploads []*ltx.FileInfo
+	}
 	registered bool
 
 	ctx    context.Context
@@ -483,7 +487,11 @@ func NewDB(path string) *DB {
 	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
 	db.openLTXFile = defaultOpenLTXFile
 	db.owe = func(int) {}
-	db.pay = func(context.Context) {}
+	db.pay = func(ctx context.Context) {
+		db.paying.Lock()
+		defer db.paying.Unlock()
+		db.payPageMap(ctx)
+	}
 
 	db.ctx, db.cancel = context.WithCancel(context.Background())
 	db.abandoned, db.abandon = context.WithCancel(context.Background())
@@ -3869,7 +3877,7 @@ func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) 
 		}
 	}
 
-	return info, db.writePageMap(ctx, db.Replica.Client, info, nil, true)
+	return info, db.writePageMap(ctx, db.Replica.Client, []*ltx.FileInfo{info}, true)
 }
 
 // Snapshot writes a snapshot to the replica for the current database position.
@@ -3901,7 +3909,7 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 	if err := db.nameCompacted(info); err != nil {
 		return info, err
 	}
-	return info, db.writePageMap(ctx, db.Replica.Client, info, nil, true)
+	return info, db.writePageMap(ctx, db.Replica.Client, []*ltx.FileInfo{info}, true)
 }
 
 func (db *DB) nameCompacted(info *ltx.FileInfo) error {
@@ -3995,7 +4003,7 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 		return nil
 	}
 
-	key, keyed := db.l0RetentionKey()
+	key, keyed, uploaded, cachedL1, hasCachedL1 := db.l0RetentionState()
 	if keyed && db.l0RetentionSettledAt(key) {
 		return nil
 	}
@@ -4003,27 +4011,49 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 	db.Logger.Debug("starting l0 retention enforcement", "retention", db.L0Retention)
 
 	dbName := filepath.Base(db.Path())
-
-	// Determine the highest TXID that has been compacted into L1.
-	itr, err := db.Replica.Client.LTXFiles(ctx, 1, 0, false)
-	if err != nil {
-		return fmt.Errorf("fetch l1 files: %w", err)
+	if !db.RetentionEnabled {
+		return db.enforceLocalL0RetentionByTime(dbName, key, keyed, cachedL1, uploaded)
 	}
-	var maxL1TXID ltx.TXID
-	for itr.Next() {
-		info := itr.Item()
-		if info.MaxTXID > maxL1TXID {
-			maxL1TXID = info.MaxTXID
+
+	if uploaded == 0 {
+		setL0RetentionGauges(dbName, 0, 0, 0)
+		if keyed {
+			db.settleL0Retention(key)
+		}
+		return nil
+	}
+
+	maxL1TXID := cachedL1
+	if !hasCachedL1 {
+		itr, err := db.Replica.Client.LTXFiles(ctx, 1, 0, false)
+		if err != nil {
+			return fmt.Errorf("fetch l1 files: %w", err)
+		}
+		var maxL1Info *ltx.FileInfo
+		for itr.Next() {
+			info := itr.Item()
+			if info.MaxTXID > maxL1TXID {
+				maxL1TXID = info.MaxTXID
+				cp := *info
+				maxL1Info = &cp
+			}
+		}
+		keyed = keyed && itr.Err() == nil
+		if err := itr.Close(); err != nil {
+			return fmt.Errorf("close l1 iterator: %w", err)
+		}
+		if maxL1Info != nil {
+			db.maxLTXFileInfos.Lock()
+			if cur := db.maxLTXFileInfos.m[1]; cur == nil || cur.MaxTXID < maxL1Info.MaxTXID {
+				db.maxLTXFileInfos.m[1] = maxL1Info
+			}
+			db.maxLTXFileInfos.Unlock()
 		}
 	}
-	keyed = keyed && itr.Err() == nil
-	if err := itr.Close(); err != nil {
-		return fmt.Errorf("close l1 iterator: %w", err)
-	}
-	if maxL1TXID == 0 {
-		internal.L0RetentionGaugeVec.WithLabelValues(dbName, "eligible").Set(0)
-		internal.L0RetentionGaugeVec.WithLabelValues(dbName, "not_compacted").Set(0)
-		internal.L0RetentionGaugeVec.WithLabelValues(dbName, "too_recent").Set(0)
+
+	limit := min(maxL1TXID, uploaded)
+	if limit == 0 {
+		setL0RetentionGauges(dbName, 0, 0, 0)
 		if keyed {
 			db.settleL0Retention(key)
 		}
@@ -4031,7 +4061,7 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 	}
 
 	threshold := time.Now().Add(-db.L0Retention)
-	itr, err = db.Replica.Client.LTXFiles(ctx, 0, 0, false)
+	itr, err := db.Replica.Client.LTXFiles(ctx, 0, 0, false)
 	if err != nil {
 		return fmt.Errorf("fetch l0 files: %w", err)
 	}
@@ -4067,17 +4097,10 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 			break
 		}
 
-		if info.MaxTXID <= maxL1TXID {
+		if info.MaxTXID <= limit {
 			deleted = append(deleted, info)
 		} else {
 			notCompactedCount++
-		}
-	}
-
-	// Count remaining files as too_recent if we stopped early
-	if !processedAll {
-		for itr.Next() {
-			tooRecentCount++
 		}
 	}
 
@@ -4086,9 +4109,7 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 		deleted = deleted[:len(deleted)-1]
 	}
 
-	internal.L0RetentionGaugeVec.WithLabelValues(dbName, "eligible").Set(float64(len(deleted)))
-	internal.L0RetentionGaugeVec.WithLabelValues(dbName, "not_compacted").Set(float64(notCompactedCount))
-	internal.L0RetentionGaugeVec.WithLabelValues(dbName, "too_recent").Set(float64(tooRecentCount))
+	setL0RetentionGauges(dbName, len(deleted), notCompactedCount, tooRecentCount)
 
 	db.Logger.Debug("l0 retention scan complete",
 		"total_l0_files", totalFiles,
@@ -4105,9 +4126,7 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 		return nil
 	}
 
-	if !db.RetentionEnabled {
-		db.Logger.Debug("skipping remote deletion (retention disabled)", "level", 0, "count", len(deleted))
-	} else if err := db.compactor.deleteUnheld(ctx, db.Replica.Client, deleted); err != nil {
+	if err := db.compactor.deleteUnheld(ctx, db.Replica.Client, deleted); err != nil {
 		return fmt.Errorf("remove expired l0 files: %w", err)
 	}
 
@@ -4118,9 +4137,7 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 			db.Logger.Error("failed to remove local l0 file", "path", localPath, "error", err)
 		}
 	}
-	if len(deleted) > 0 {
-		db.invalidatePosCache()
-	}
+	db.invalidatePosCache()
 
 	db.Logger.Info("l0 retention enforced", "deleted_count", len(deleted), "max_l1_txid", maxL1TXID)
 
@@ -4130,28 +4147,146 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 	return nil
 }
 
+func (db *DB) enforceLocalL0RetentionByTime(dbName string, key l0RetentionKey, keyed bool, maxL1TXID, uploaded ltx.TXID) error {
+	limit := min(maxL1TXID, uploaded)
+	if limit == 0 {
+		setL0RetentionGauges(dbName, 0, 0, 0)
+		if keyed {
+			db.settleL0Retention(key)
+		}
+		return nil
+	}
+
+	ents, err := os.ReadDir(db.LTXLevelDir(0))
+	if os.IsNotExist(err) {
+		setL0RetentionGauges(dbName, 0, 0, 0)
+		if keyed {
+			db.settleL0Retention(key)
+		}
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("read local l0 dir: %w", err)
+	}
+
+	type localL0File struct {
+		ent     os.DirEntry
+		minTXID ltx.TXID
+		maxTXID ltx.TXID
+	}
+	files := make([]localL0File, 0, len(ents))
+	for _, ent := range ents {
+		if ent.IsDir() {
+			continue
+		}
+		minTXID, maxTXID, err := ltx.ParseFilename(ent.Name())
+		if err != nil {
+			continue
+		}
+		files = append(files, localL0File{ent: ent, minTXID: minTXID, maxTXID: maxTXID})
+	}
+
+	threshold := time.Now().Add(-db.L0Retention)
+	var (
+		deleted           []localL0File
+		lastFile          localL0File
+		hasLast           bool
+		processedAll      = true
+		totalFiles        int
+		notCompactedCount int
+		tooRecentCount    int
+	)
+	for _, f := range files {
+		fi, err := f.ent.Info()
+		if os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("stat local l0 file: %w", err)
+		}
+		lastFile = f
+		hasLast = true
+		totalFiles++
+
+		if fi.ModTime().UTC().After(threshold) {
+			processedAll = false
+			tooRecentCount++
+			break
+		}
+
+		if f.maxTXID <= limit {
+			deleted = append(deleted, f)
+		} else {
+			notCompactedCount++
+		}
+	}
+
+	if processedAll && len(deleted) > 0 && hasLast && deleted[len(deleted)-1].minTXID == lastFile.minTXID && deleted[len(deleted)-1].maxTXID == lastFile.maxTXID {
+		deleted = deleted[:len(deleted)-1]
+	}
+
+	setL0RetentionGauges(dbName, len(deleted), notCompactedCount, tooRecentCount)
+
+	db.Logger.Debug("l0 retention scan complete",
+		"total_l0_files", totalFiles,
+		"eligible_for_deletion", len(deleted),
+		"not_compacted_yet", notCompactedCount,
+		"too_recent", tooRecentCount,
+		"max_l1_txid", maxL1TXID)
+
+	if len(deleted) == 0 {
+		if keyed && processedAll {
+			db.settleL0Retention(key)
+		}
+		return nil
+	}
+
+	for _, f := range deleted {
+		localPath := db.LTXPath(0, f.minTXID, f.maxTXID)
+		db.Logger.Debug("deleting expired local l0 file", "minTXID", f.minTXID, "maxTXID", f.maxTXID, "path", localPath)
+		if err := os.Remove(localPath); err != nil && !os.IsNotExist(err) {
+			db.Logger.Error("failed to remove local l0 file", "path", localPath, "error", err)
+		}
+	}
+	db.invalidatePosCache()
+
+	db.Logger.Info("l0 retention enforced", "deleted_count", len(deleted), "max_l1_txid", maxL1TXID)
+
+	if keyed && processedAll {
+		db.settleL0Retention(key)
+	}
+	return nil
+}
+
+func setL0RetentionGauges(dbName string, eligible, notCompacted, tooRecent int) {
+	internal.L0RetentionGaugeVec.WithLabelValues(dbName, "eligible").Set(float64(eligible))
+	internal.L0RetentionGaugeVec.WithLabelValues(dbName, "not_compacted").Set(float64(notCompacted))
+	internal.L0RetentionGaugeVec.WithLabelValues(dbName, "too_recent").Set(float64(tooRecent))
+}
+
 type l0RetentionKey struct {
 	l0, uploaded, l1 ltx.TXID
 	retention        time.Duration
 	deletes          bool
 }
 
-func (db *DB) l0RetentionKey() (l0RetentionKey, bool) {
-	uploaded := db.Replica.Pos().TXID
+func (db *DB) l0RetentionState() (key l0RetentionKey, keyed bool, uploaded, cachedL1 ltx.TXID, hasCachedL1 bool) {
+	uploaded = db.Replica.Pos().TXID
 	db.maxLTXFileInfos.Lock()
 	defer db.maxLTXFileInfos.Unlock()
 	l0, ok0 := db.maxLTXFileInfos.m[0]
 	l1, ok1 := db.maxLTXFileInfos.m[1]
-	if !ok0 || !ok1 {
-		return l0RetentionKey{}, false
+	if ok1 && l1 != nil {
+		cachedL1, hasCachedL1 = l1.MaxTXID, true
+	}
+	if !ok0 || l0 == nil || !hasCachedL1 {
+		return l0RetentionKey{}, false, uploaded, cachedL1, hasCachedL1
 	}
 	return l0RetentionKey{
 		l0:        l0.MaxTXID,
 		uploaded:  uploaded,
-		l1:        l1.MaxTXID,
+		l1:        cachedL1,
 		retention: db.L0Retention,
 		deletes:   db.RetentionEnabled,
-	}, true
+	}, true, uploaded, cachedL1, hasCachedL1
 }
 
 func (db *DB) l0RetentionSettledAt(key l0RetentionKey) bool {

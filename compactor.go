@@ -358,29 +358,23 @@ func (c *Compactor) EnforceL0Retention(ctx context.Context, retention time.Durat
 	if retention <= 0 {
 		return nil
 	}
+	if !c.RetentionEnabled && c.LocalFileDeleter == nil {
+		return nil
+	}
 
 	c.logger.Debug("enforcing l0 retention", "retention", retention)
 
-	itr, err := c.client.LTXFiles(ctx, 1, 0, false)
+	maxL1Info, err := c.MaxLTXFileInfo(ctx, 1)
 	if err != nil {
 		return fmt.Errorf("fetch l1 files: %w", err)
 	}
-	var maxL1TXID ltx.TXID
-	for itr.Next() {
-		info := itr.Item()
-		if info.MaxTXID > maxL1TXID {
-			maxL1TXID = info.MaxTXID
-		}
-	}
-	if err := itr.Close(); err != nil {
-		return fmt.Errorf("close l1 iterator: %w", err)
-	}
+	maxL1TXID := maxL1Info.MaxTXID
 	if maxL1TXID == 0 {
 		return nil
 	}
 
 	threshold := time.Now().Add(-retention)
-	itr, err = c.client.LTXFiles(ctx, 0, 0, false)
+	itr, err := c.client.LTXFiles(ctx, 0, 0, false)
 	if err != nil {
 		return fmt.Errorf("fetch l0 files: %w", err)
 	}

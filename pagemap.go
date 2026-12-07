@@ -142,14 +142,23 @@ type pageMapLast struct {
 	sections []pageMapSection
 }
 
-func (last pageMapLast) known(upload *ltx.FileInfo) ([]*ltx.FileInfo, ltx.TXID) {
-	known := make([]*ltx.FileInfo, 0, len(last.sections)+1)
+func (last pageMapLast) known(uploads []*ltx.FileInfo) ([]*ltx.FileInfo, ltx.TXID) {
+	known := make([]*ltx.FileInfo, 0, len(last.sections)+len(uploads))
 	for _, sec := range last.sections {
-		if !samePageMapFile(sec.info, upload) {
+		if !containsPageMapFile(uploads, sec.info) {
 			known = append(known, sec.info)
 		}
 	}
-	return append(known, upload), max(upload.MaxTXID, last.txID)
+	txID := last.txID
+	for _, upload := range uploads {
+		if i := slices.IndexFunc(known, func(info *ltx.FileInfo) bool { return samePageMapFile(info, upload) }); i >= 0 {
+			known[i] = upload
+		} else {
+			known = append(known, upload)
+		}
+		txID = max(txID, upload.MaxTXID)
+	}
+	return known, txID
 }
 
 func readPageMap(r io.ReaderAt, size int64) (pageMapLast, error) {
@@ -212,6 +221,12 @@ func samePageMapFile(a, b *ltx.FileInfo) bool {
 	return a.Level == b.Level && a.MinTXID == b.MinTXID && a.MaxTXID == b.MaxTXID
 }
 
+func containsPageMapFile(files []*ltx.FileInfo, target *ltx.FileInfo) bool {
+	return slices.ContainsFunc(files, func(info *ltx.FileInfo) bool {
+		return samePageMapFile(info, target)
+	})
+}
+
 func planPageMap(known []*ltx.FileInfo, base, txID ltx.TXID) []*ltx.FileInfo {
 	var plan []*ltx.FileInfo
 	at := base
@@ -244,7 +259,91 @@ type pageMapState struct {
 	retired  bool
 }
 
-func (db *DB) writePageMap(ctx context.Context, replica ReplicaClient, upload *ltx.FileInfo, local *os.File, always bool) error {
+func (db *DB) owePageMap(client ReplicaClient, info *ltx.FileInfo) {
+	if _, ok := client.(PageMapClient); !ok {
+		return
+	}
+	db.pageMapDebt.Lock()
+	db.pageMapDebt.uploads = append(db.pageMapDebt.uploads, info)
+	db.pageMapDebt.Unlock()
+}
+
+func (db *DB) takePageMapDebt() []*ltx.FileInfo {
+	db.pageMapDebt.Lock()
+	defer db.pageMapDebt.Unlock()
+	uploads := db.pageMapDebt.uploads
+	db.pageMapDebt.uploads = nil
+	return uploads
+}
+
+func (db *DB) restorePageMapDebt(uploads []*ltx.FileInfo) {
+	db.pageMapDebt.Lock()
+	db.pageMapDebt.uploads = append(uploads, db.pageMapDebt.uploads...)
+	db.pageMapDebt.Unlock()
+}
+
+func (db *DB) dropPageMapDebtThrough(txID ltx.TXID) {
+	db.pageMapDebt.Lock()
+	defer db.pageMapDebt.Unlock()
+	db.pageMapDebt.uploads = slices.DeleteFunc(db.pageMapDebt.uploads, func(info *ltx.FileInfo) bool {
+		return info.MaxTXID <= txID
+	})
+	if len(db.pageMapDebt.uploads) == 0 {
+		db.pageMapDebt.uploads = nil
+	}
+}
+
+func (db *DB) payPageMap(ctx context.Context) {
+	uploads := db.takePageMapDebt()
+	if len(uploads) == 0 {
+		return
+	}
+	if err := db.writePageMap(ctx, db.Replica.Client, uploads, false); err != nil {
+		txID := uploads[len(uploads)-1].MaxTXID
+		db.restorePageMapDebt(uploads)
+		if !isShutdownError(ctx, err) {
+			db.Logger.Warn("page map not written", "txid", uint64(txID), "error", err.Error())
+		}
+	}
+}
+
+func (db *DB) pageMapHeader(ctx context.Context, replica ReplicaClient, info *ltx.FileInfo) (ltx.Header, error) {
+	if info.Level == 0 {
+		f, err := os.Open(db.LTXPath(0, info.MinTXID, info.MaxTXID))
+		if err == nil {
+			defer func() { _ = f.Close() }()
+			hdr, _, err := ltx.PeekHeader(io.NewSectionReader(f, 0, ltx.HeaderSize))
+			if err != nil {
+				return ltx.Header{}, fmt.Errorf("read the header of the uploaded file: %w", err)
+			}
+			return hdr, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return ltx.Header{}, fmt.Errorf("open the uploaded file: %w", err)
+		}
+	}
+	hdr, err := FetchLTXHeader(ctx, replica, info)
+	if err != nil {
+		return ltx.Header{}, fmt.Errorf("read the header of the page map's last file: %w", err)
+	}
+	return hdr, nil
+}
+
+func (db *DB) scanPageMapIndex(ctx context.Context, replica ReplicaClient, info *ltx.FileInfo, fn func(pgno uint32, offset, size int64) error) error {
+	if info.Level == 0 {
+		f, err := os.Open(db.LTXPath(0, info.MinTXID, info.MaxTXID))
+		if err == nil {
+			defer func() { _ = f.Close() }()
+			return scanLocalPageIndex(f, info.Size, fn)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return scanPageIndex(ctx, replica, info, fn)
+}
+
+func (db *DB) writePageMap(ctx context.Context, replica ReplicaClient, uploads []*ltx.FileInfo, always bool) error {
 	client, ok := replica.(PageMapClient)
 	if !ok {
 		return nil
@@ -258,13 +357,13 @@ func (db *DB) writePageMap(ctx context.Context, replica ReplicaClient, upload *l
 	if err != nil {
 		return err
 	}
-	known, txID := last.known(upload)
+	known, txID := last.known(uploads)
 	plan := planPageMap(known, db.BaseTXID, txID)
 	if plan == nil && last.f == nil && !s.unmapped {
 		if last, err = s.fetch(ctx, client, db.MetaPath()); err != nil {
 			return err
 		}
-		known, txID = last.known(upload)
+		known, txID = last.known(uploads)
 		plan = planPageMap(known, db.BaseTXID, txID)
 	}
 	defer func() { _ = last.f.Close() }()
@@ -287,14 +386,9 @@ func (db *DB) writePageMap(ctx context.Context, replica ReplicaClient, upload *l
 
 	newest := plan[len(plan)-1]
 	hdr := ltx.Header{PageSize: last.pageSize, Commit: last.commit}
-	switch {
-	case local != nil && samePageMapFile(newest, upload):
-		if hdr, _, err = ltx.PeekHeader(io.NewSectionReader(local, 0, ltx.HeaderSize)); err != nil {
-			return fmt.Errorf("read the header of the uploaded file: %w", err)
-		}
-	case last.f == nil || newest.MaxTXID != last.txID:
-		if hdr, err = FetchLTXHeader(ctx, replica, newest); err != nil {
-			return fmt.Errorf("read the header of the page map's last file: %w", err)
+	if last.f == nil || newest.MaxTXID != last.txID {
+		if hdr, err = db.pageMapHeader(ctx, replica, newest); err != nil {
+			return err
 		}
 	}
 
@@ -305,19 +399,13 @@ func (db *DB) writePageMap(ctx context.Context, replica ReplicaClient, upload *l
 	defer func() { _ = os.Remove(tmp.Name()) }()
 	defer func() { _ = tmp.Close() }()
 	size, err := encodePageMap(tmp, hdr, plan, func(w io.Writer, info *ltx.FileInfo) (uint64, error) {
-		if i := slices.IndexFunc(last.sections, func(sec pageMapSection) bool { return samePageMapFile(sec.info, info) && sec.info.Size == info.Size }); i >= 0 && !samePageMapFile(info, upload) {
+		if i := slices.IndexFunc(last.sections, func(sec pageMapSection) bool { return samePageMapFile(sec.info, info) && sec.info.Size == info.Size }); i >= 0 && !containsPageMapFile(uploads, info) {
 			sec := last.sections[i]
 			_, err := io.Copy(w, io.NewSectionReader(last.f, sec.at, int64(sec.records)*PageMapRunSize))
 			return sec.records, err
 		}
 		runs := &pageMapRuns{w: w}
-		var err error
-		if local != nil && samePageMapFile(info, upload) {
-			err = scanLocalPageIndex(local, info.Size, runs.add)
-		} else {
-			err = scanPageIndex(ctx, replica, info, runs.add)
-		}
-		if err != nil {
+		if err := db.scanPageMapIndex(ctx, replica, info, runs.add); err != nil {
 			return 0, fmt.Errorf("read the page index of %s: %w", ltx.FormatFilename(info.MinTXID, info.MaxTXID), err)
 		}
 		if err := runs.flush(); err != nil {
@@ -335,18 +423,21 @@ func (db *DB) writePageMap(ctx context.Context, replica ReplicaClient, upload *l
 		return err
 	}
 	if published <= newest.MaxTXID && (always || newest.MaxTXID >= published+PageMapUploadsPerPublish) {
-		err = s.publish(ctx, db.Logger, client, db.MetaPath(), io.NewSectionReader(tmp, 0, size), newest.MaxTXID, version)
+		err = s.publish(ctx, db.Logger, client, db.MetaPath(), io.NewSectionReader(tmp, 0, size), newest.MaxTXID, version, db.RetentionEnabled)
 	}
 	if err := keepPageMap(tmp, path); err != nil {
 		return err
 	}
 	s.unmapped = false
+	if err == nil {
+		db.dropPageMapDebtThrough(newest.MaxTXID)
+	}
 	return err
 }
 
-func (s *pageMapState) publish(ctx context.Context, logger *slog.Logger, client PageMapClient, dir string, r *io.SectionReader, txID ltx.TXID, version string) error {
+func (s *pageMapState) publish(ctx context.Context, logger *slog.Logger, client PageMapClient, dir string, r *io.SectionReader, txID ltx.TXID, version string, deleteRetired bool) error {
 	// TODO: delete this once no map.pmap writer can run.
-	if !s.retired {
+	if deleteRetired && !s.retired {
 		err := client.DeleteHead(ctx, client.ObjectKey(retiredPageMapName))
 		if err != nil {
 			logger.Warn("retired page map not deleted", "error", err.Error())

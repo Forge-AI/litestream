@@ -757,12 +757,49 @@ func (r *pageMapRig) exec(t *testing.T, ctx context.Context, query string) {
 	}
 }
 
-func (r *pageMapRig) ship(t *testing.T, ctx context.Context) {
-	t.Helper()
-	if err := r.db.Sync(ctx); err != nil {
+func TestPageMap_RetentionDisabledSkipsDeletingRetiredMapPmap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rig := openPageMapRig(t, ctx, t.TempDir())
+	retired := rig.client.ObjectKey("map.pmap")
+	if err := rig.client.WriteHead(ctx, retired, []byte("PMAP")); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.db.Replica.Sync(ctx); err != nil {
+	retiredExists := func() bool {
+		_, err := rig.client.ReadHead(ctx, retired)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+
+	rig.db.RetentionEnabled = false
+	rig.exec(t, ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)`)
+	insertHandoverRows(t, ctx, rig.sqldb, 1, 10)
+	rig.ship(t, ctx)
+	rig.client.taken()
+	if _, err := rig.db.Snapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if mapWrites, _, deletes := rig.client.heads(); mapWrites != 1 || len(deletes) != 0 || !retiredExists() {
+		t.Fatalf("publish with retention disabled put %d times and deleted %q (exists=%v), want 1 put and no delete", mapWrites, deletes, retiredExists())
+	}
+
+	rig.db.RetentionEnabled = true
+	insertHandoverRows(t, ctx, rig.sqldb, 11, 1)
+	rig.ship(t, ctx)
+	rig.client.taken()
+	if _, err := rig.db.Compact(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if mapWrites, _, deletes := rig.client.heads(); mapWrites != 1 || !slices.Equal(deletes, []string{retired}) || retiredExists() {
+		t.Fatalf("publish with retention enabled put %d times and deleted %q (exists=%v), want 1 put and %s deleted", mapWrites, deletes, retiredExists(), retired)
+	}
+}
+
+func (r *pageMapRig) ship(t *testing.T, ctx context.Context) {
+	t.Helper()
+	if err := r.db.SyncAndWait(ctx); err != nil {
 		t.Fatal(err)
 	}
 }
