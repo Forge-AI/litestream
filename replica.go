@@ -54,6 +54,10 @@ type Replica struct {
 	HeadKey string
 	head    headState
 
+	// LastUploadedTXID is the last TXID the previous writer uploaded, where
+	// a replica with no position starts its L0 listing.
+	LastUploadedTXID ltx.TXID
+
 	// Time between syncs with the shadow WAL.
 	SyncInterval time.Duration
 
@@ -343,9 +347,14 @@ func (r *Replica) raiseCachedL0Max(info *ltx.FileInfo) {
 }
 
 func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, err error) {
-	info, err := r.maxL0FileInfoFromOldestLocalL0(ctx)
+	info, err := r.maxL0FileInfoFrom(ctx, r.LastUploadedTXID)
 	if err != nil {
-		return pos, fmt.Errorf("max ltx file from local l0: %w", err)
+		return pos, fmt.Errorf("max ltx file from last upload: %w", err)
+	}
+	if info.MaxTXID == 0 {
+		if info, err = r.maxL0FileInfoFromOldestLocalL0(ctx); err != nil {
+			return pos, fmt.Errorf("max ltx file from local l0: %w", err)
+		}
 	}
 	if info.MaxTXID == 0 {
 		if info, err = r.MaxLTXFileInfo(ctx, 0); err != nil {
@@ -376,8 +385,14 @@ func (r *Replica) maxL0FileInfoFromOldestLocalL0(ctx context.Context) (ltx.FileI
 	if oldest < 2 {
 		return ltx.FileInfo{}, nil
 	}
-	seek := oldest - 1
-	itr, err := r.Client.LTXFiles(ctx, 0, seek, false)
+	return r.maxL0FileInfoFrom(ctx, oldest-1)
+}
+
+func (r *Replica) maxL0FileInfoFrom(ctx context.Context, anchor ltx.TXID) (ltx.FileInfo, error) {
+	if anchor == 0 {
+		return ltx.FileInfo{}, nil
+	}
+	itr, err := r.Client.LTXFiles(ctx, 0, anchor, false)
 	if err != nil {
 		return ltx.FileInfo{}, err
 	}
@@ -385,7 +400,7 @@ func (r *Replica) maxL0FileInfoFromOldestLocalL0(ctx context.Context) (ltx.FileI
 	var info ltx.FileInfo
 	for itr.Next() {
 		item := itr.Item()
-		if info.MaxTXID == 0 && item.MinTXID != seek {
+		if info.MaxTXID == 0 && item.MinTXID != anchor {
 			return ltx.FileInfo{}, itr.Close()
 		}
 		if item.MaxTXID > info.MaxTXID {
