@@ -76,6 +76,7 @@ type DB struct {
 	abandoned                 context.Context
 	abandon                   context.CancelFunc
 	opened                    bool // true if Open() was called and Close() not yet called
+	closing                   bool
 	openedAt                  time.Time
 	syncState                 syncState
 	syncDiag                  diagState
@@ -985,6 +986,7 @@ func (db *DB) Open() (err error) {
 	}
 	// Recreate context for fresh start (handles reopen after close)
 	db.ctx, db.cancel = context.WithCancel(context.Background())
+	db.closing = false
 	db.mu.Unlock()
 
 	// Close deletes the per-database series, so recreate them.
@@ -1028,11 +1030,30 @@ func (db *DB) Open() (err error) {
 	return nil
 }
 
+func (db *DB) admit(ctx context.Context) (context.Context, func(), bool) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if !db.opened || db.closing {
+		return nil, nil, false
+	}
+	db.wg.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(db.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+		db.wg.Done()
+	}, true
+}
+
 // Close flushes outstanding WAL writes to replicas, releases the read lock,
 // and closes the database. If Done is set, closing it interrupts the shutdown
 // sync retry loop and cancels any in-flight sync attempt.
 func (db *DB) Close(ctx context.Context) (err error) {
 	db.cancel()
+	db.mu.Lock()
+	db.closing = true
+	db.mu.Unlock()
 	db.wg.Wait()
 
 	// Acquire without honoring caller cancellation: the cleanup below
@@ -3552,6 +3573,12 @@ func snapshotHeaderWALRange(maxOffset, frameSize int64) (offset, size int64) {
 // Returns metadata for the newly written compaction file. Returns ErrNoCompaction
 // if no new files are available to be compacted.
 func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) {
+	ctx, done, ok := db.admit(ctx)
+	if !ok {
+		return nil, ErrDatabaseNotOpen
+	}
+	defer done()
+
 	info, err := db.compactor.Compact(ctx, dstLevel)
 	if err != nil {
 		return nil, err
@@ -3564,7 +3591,7 @@ func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) 
 	if dstLevel == 1 {
 		if err := db.EnforceL0RetentionByTime(ctx); err != nil {
 			// Don't log context cancellation errors during shutdown
-			if !isShutdownError(ctx, err) {
+			if !errors.Is(err, ErrDatabaseNotOpen) && !isShutdownError(ctx, err) {
 				db.Logger.Error("enforce L0 time retention", "error", err)
 			}
 		}
@@ -3579,6 +3606,13 @@ func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) 
 // Callers that want to skip duplicates check first, as Store.CompactDB does.
 func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 	started := time.Now()
+	ctx, done, ok := db.admit(ctx)
+	if !ok {
+		db.Logger.Warn("level snapshot failed", "elapsed_ms", time.Since(started).Milliseconds(), "error", ErrDatabaseNotOpen.Error())
+		return nil, ErrDatabaseNotOpen
+	}
+	defer done()
+
 	pos, r, err := db.SnapshotReader(ctx)
 	if err != nil {
 		db.Logger.Warn("level snapshot failed", "elapsed_ms", time.Since(started).Milliseconds(), "error", err.Error())
@@ -3690,6 +3724,12 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 	if db.L0Retention <= 0 {
 		return nil
 	}
+
+	ctx, done, ok := db.admit(ctx)
+	if !ok {
+		return ErrDatabaseNotOpen
+	}
+	defer done()
 
 	key, keyed := db.l0RetentionKey()
 	if keyed && db.l0RetentionSettledAt(key) {

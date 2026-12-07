@@ -7,6 +7,7 @@ import (
 	"io"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -842,4 +843,76 @@ func TestStore_Close_StopsMonitorsBeforeClosingDBs(t *testing.T) {
 	if err := <-client.drained; err != nil {
 		require.ErrorIs(t, err, context.Canceled)
 	}
+}
+
+func TestStore_UnregisterDB_WaitsForCompaction(t *testing.T) {
+	backing := testingutil.NewFileReplicaClient(t)
+	entered := make(chan struct{})
+	var enterOnce sync.Once
+	var writeReturned atomic.Bool
+	var l1Writes atomic.Int64
+
+	client := &mock.ReplicaClient{
+		LTXFilesFunc:       backing.LTXFiles,
+		OpenLTXFileFunc:    backing.OpenLTXFile,
+		DeleteLTXFilesFunc: backing.DeleteLTXFiles,
+		DeleteAllFunc:      backing.DeleteAll,
+		WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+			if level != 1 {
+				return backing.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+			}
+			l1Writes.Add(1)
+			enterOnce.Do(func() { close(entered) })
+			<-ctx.Done()
+			writeReturned.Store(true)
+			return nil, ctx.Err()
+		},
+	}
+
+	path := filepath.Join(t.TempDir(), "db")
+	db := testingutil.NewDB(t, path)
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+
+	levels := litestream.CompactionLevels{
+		{Level: 0},
+		{Level: 1, Interval: time.Hour},
+	}
+	s := litestream.NewStore(nil, levels)
+	s.CompactionMonitorEnabled = false
+	require.NoError(t, s.Open(t.Context()))
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+	registered, err := s.RegisterDB(db)
+	require.NoError(t, err)
+	require.Same(t, db, registered)
+
+	sqldb := testingutil.MustOpenSQLDB(t, db.Path())
+	t.Cleanup(func() { _ = sqldb.Close() })
+
+	for _, query := range []string{`CREATE TABLE t (id INT);`, `INSERT INTO t (id) VALUES (1);`} {
+		_, err := sqldb.ExecContext(t.Context(), query)
+		require.NoError(t, err)
+		require.NoError(t, db.Sync(t.Context()))
+		require.NoError(t, db.Replica.Sync(t.Context()))
+	}
+
+	compactErr := make(chan error, 1)
+	go func() {
+		_, err := s.CompactDB(t.Context(), db, levels[1])
+		compactErr <- err
+	}()
+
+	<-entered
+
+	require.NoError(t, s.UnregisterDB(t.Context(), db.Path()))
+	require.True(t, writeReturned.Load())
+	require.ErrorIs(t, <-compactErr, context.Canceled)
+
+	require.Equal(t, int64(1), l1Writes.Load())
+	_, err = s.CompactDB(t.Context(), db, levels[1])
+	require.ErrorIs(t, err, litestream.ErrDatabaseNotOpen)
+	require.Equal(t, int64(1), l1Writes.Load())
 }

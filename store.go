@@ -502,9 +502,11 @@ func (s *Store) SyncDB(ctx context.Context, path string, wait, checkpoint bool) 
 		warnDeadline()
 	}()
 
-	if !db.IsOpen() {
+	opCtx, done, ok := db.admit(ctx)
+	if !ok {
 		return SyncDBResult{}, fmt.Errorf("%w: %s", ErrDatabaseNotOpen, path)
 	}
+	defer done()
 
 	phase.Store("read_position_before")
 	_, beforeTXID, err := db.MaxLTX()
@@ -515,20 +517,20 @@ func (s *Store) SyncDB(ctx context.Context, path string, wait, checkpoint bool) 
 	switch {
 	case checkpoint:
 		phase.Store("checkpoint")
-		if err := db.CheckpointOutlivingCaller(ctx); err != nil {
+		if err := db.CheckpointOutlivingCaller(opCtx); err != nil {
 			if !isSQLiteBusyError(err) {
 				return SyncDBResult{}, fmt.Errorf("checkpoint database: %w", err)
 			}
-			db.Logger.Log(ctx, internal.LevelTrace, "passive checkpoint skipped", "reason", "database busy")
+			db.Logger.Log(opCtx, internal.LevelTrace, "passive checkpoint skipped", "reason", "database busy")
 		}
 	case wait:
 		phase.Store("sync_and_wait")
-		if err := db.SyncAndWait(ctx); err != nil {
+		if err := db.SyncAndWait(opCtx); err != nil {
 			return SyncDBResult{}, fmt.Errorf("sync database: %w", err)
 		}
 	default:
 		phase.Store("sync")
-		if err := db.Sync(ctx); err != nil {
+		if err := db.Sync(opCtx); err != nil {
 			return SyncDBResult{}, fmt.Errorf("sync database: %w", err)
 		}
 	}
@@ -676,7 +678,7 @@ func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel
 			}
 			_, err := s.CompactDB(ctx, db, lvl)
 			switch {
-			case errors.Is(err, ErrNoCompaction), errors.Is(err, ErrCompactionTooEarly):
+			case errors.Is(err, ErrNoCompaction), errors.Is(err, ErrCompactionTooEarly), errors.Is(err, ErrDatabaseNotOpen):
 				db.Logger.Debug("no compaction", "level", lvl.Level, "path", db.Path())
 			case errors.Is(err, ErrDBNotReady):
 				db.Logger.Debug("db not ready, skipping", "level", lvl.Level, "path", db.Path(), "error", err)
@@ -686,7 +688,7 @@ func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel
 			}
 
 			if lvl.Level == SnapshotLevel {
-				if err := s.EnforceSnapshotRetention(ctx, db); err != nil && !isShutdownError(ctx, err) {
+				if err := s.EnforceSnapshotRetention(ctx, db); err != nil && !errors.Is(err, ErrDatabaseNotOpen) && !isShutdownError(ctx, err) {
 					db.Logger.Error("retention enforcement failed", "error", err)
 				}
 			}
@@ -736,7 +738,7 @@ LOOP:
 				continue // skip disabled DBs
 			}
 			if err := db.EnforceL0RetentionByTime(ctx); err != nil {
-				if isShutdownError(ctx, err) {
+				if errors.Is(err, ErrDatabaseNotOpen) || isShutdownError(ctx, err) {
 					continue
 				}
 				db.Logger.Error("l0 retention enforcement failed", "path", db.Path(), "error", err)
@@ -857,6 +859,12 @@ func (s *Store) allDatabasesHealthy(since time.Time) bool {
 // CompactDB performs a compaction or snapshot for a given database on a single destination level.
 // This function will only proceed if a compaction has not occurred before the last compaction time.
 func (s *Store) CompactDB(ctx context.Context, db *DB, lvl *CompactionLevel) (*ltx.FileInfo, error) {
+	ctx, done, ok := db.admit(ctx)
+	if !ok {
+		return nil, ErrDatabaseNotOpen
+	}
+	defer done()
+
 	// Skip if database is not yet initialized (page size unknown).
 	if db.PageSize() == 0 {
 		return nil, &DBNotReadyError{Reason: "page size not initialized"}
@@ -927,6 +935,12 @@ func (s *Store) CompactDB(ctx context.Context, db *DB, lvl *CompactionLevel) (*l
 // EnforceSnapshotRetention removes old snapshots by timestamp and then
 // cleans up all lower levels based on minimum snapshot TXID.
 func (s *Store) EnforceSnapshotRetention(ctx context.Context, db *DB) error {
+	ctx, done, ok := db.admit(ctx)
+	if !ok {
+		return ErrDatabaseNotOpen
+	}
+	defer done()
+
 	// Enforce retention for the snapshot level.
 	minSnapshotTXID, err := db.EnforceSnapshotRetention(ctx, time.Now().Add(-s.SnapshotRetention))
 	if err != nil {
