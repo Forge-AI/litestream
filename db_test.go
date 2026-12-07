@@ -1504,6 +1504,7 @@ func TestDB_EnforceL0RetentionByTime_CachedL1StopsEarlyAndRespectsPos(t *testing
 		_, err := os.Stat(fileClient.LTXFilePath(0, txID, txID))
 		require.NoError(t, err, "expected remote L0 %s above Replica.Pos kept", txID)
 	}
+	db.Replica.SetPos(ltx.Pos{TXID: 4})
 }
 
 func TestDB_EnforceL0RetentionByTime(t *testing.T) {
