@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -154,4 +155,26 @@ func (w *stallLog) Write(p []byte) (int, error) {
 		w.stalls.Add(1)
 	}
 	return len(p), nil
+}
+
+func TestDB_HolderStackNamesTheCallTheActiveHolderWaitsIn(t *testing.T) {
+	db := openReplicatedDB(t)
+	if stack := db.holderStack(); stack != "" {
+		t.Fatalf("an idle database's holder stack = %q, want none", stack)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	go holdSyncDiagUntil(db, entered, release)
+	<-entered
+	defer close(release)
+
+	if stack := db.holderStack(); !strings.Contains(stack, "holdSyncDiagUntil") {
+		t.Fatalf("holder stack = %q, want the frame the holder waits in", stack)
+	}
+}
+
+func holdSyncDiagUntil(db *DB, entered chan<- struct{}, release <-chan struct{}) {
+	db.beginSyncDiag(diagOpSync)
+	defer db.finishSyncDiag(nil)
+	close(entered)
+	<-release
 }

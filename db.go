@@ -439,6 +439,7 @@ type diagState struct {
 	executorWaiterCount int
 	executorWaitStarted time.Time
 	snapshotStarted     chan struct{}
+	goroutine           uint64
 }
 
 // SyncDiagnostic reports the latest DB sync/checkpoint activity.
@@ -450,6 +451,7 @@ type SyncDiagnostic struct {
 	StartedAt           *time.Time `json:"started_at,omitempty"`
 	UpdatedAt           *time.Time `json:"updated_at,omitempty"`
 	ElapsedSeconds      float64    `json:"elapsed_seconds,omitempty"`
+	PhaseSeconds        float64    `json:"phase_seconds,omitempty"`
 	TXID                uint64     `json:"txid,omitempty"`
 	WALSize             int64      `json:"wal_size,omitempty"`
 	LastSyncedWALOffset int64      `json:"last_synced_wal_offset,omitempty"`
@@ -649,6 +651,9 @@ func (db *DB) SyncDiagnostic() SyncDiagnostic {
 		}
 		diag.ElapsedSeconds = end.Sub(db.syncDiag.startedAt).Seconds()
 	}
+	if db.syncDiag.active {
+		diag.PhaseSeconds = time.Since(db.syncDiag.updatedAt).Seconds()
+	}
 	return diag
 }
 
@@ -656,8 +661,11 @@ func (db *DB) beginSyncDiag(operation diagOp) {
 	now := time.Now()
 	walSize, _ := db.walFileSize()
 
+	goroutine := goroutineID()
+
 	db.syncDiag.Lock()
 	db.syncDiag.active = true
+	db.syncDiag.goroutine = goroutine
 	db.syncDiag.operation = operation
 	db.syncDiag.phase = diagPhaseStarting
 	db.syncDiag.startedAt = now
