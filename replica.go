@@ -347,19 +347,9 @@ func (r *Replica) raiseCachedL0Max(info *ltx.FileInfo) {
 }
 
 func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, err error) {
-	info, err := r.maxL0FileInfoFrom(ctx, r.LastUploadedTXID)
+	info, err := r.maxL0FileInfo(ctx)
 	if err != nil {
-		return pos, fmt.Errorf("max ltx file from last upload: %w", err)
-	}
-	if info.MaxTXID == 0 {
-		if info, err = r.maxL0FileInfoFromOldestLocalL0(ctx); err != nil {
-			return pos, fmt.Errorf("max ltx file from local l0: %w", err)
-		}
-	}
-	if info.MaxTXID == 0 {
-		if info, err = r.MaxLTXFileInfo(ctx, 0); err != nil {
-			return pos, fmt.Errorf("max ltx file: %w", err)
-		}
+		return pos, err
 	}
 	if info.MaxTXID == 0 {
 		if info, err = r.maxRestorableLTXFileInfo(ctx); err != nil {
@@ -367,6 +357,24 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, err error) {
 		}
 	}
 	return ltx.Pos{TXID: max(info.MaxTXID, r.db.BaseTXID)}, nil
+}
+
+func (r *Replica) maxL0FileInfo(ctx context.Context) (ltx.FileInfo, error) {
+	info, err := r.maxL0FileInfoFrom(ctx, r.LastUploadedTXID)
+	if err != nil {
+		return info, fmt.Errorf("max ltx file from last upload: %w", err)
+	}
+	if info.MaxTXID == 0 {
+		if info, err = r.maxL0FileInfoFromOldestLocalL0(ctx); err != nil {
+			return info, fmt.Errorf("max ltx file from local l0: %w", err)
+		}
+	}
+	if info.MaxTXID == 0 {
+		if info, err = r.MaxLTXFileInfo(ctx, 0); err != nil {
+			return info, fmt.Errorf("max ltx file: %w", err)
+		}
+	}
+	return info, nil
 }
 
 func (r *Replica) maxL0FileInfoFromOldestLocalL0(ctx context.Context) (ltx.FileInfo, error) {
@@ -411,8 +419,11 @@ func (r *Replica) maxL0FileInfoFrom(ctx context.Context, anchor ltx.TXID) (ltx.F
 }
 
 func (r *Replica) maxRestorableLTXFileInfo(ctx context.Context) (ltx.FileInfo, error) {
-	var latest ltx.FileInfo
-	for level := 0; level <= SnapshotLevel; level++ {
+	latest, err := r.maxL0FileInfo(ctx)
+	if err != nil {
+		return ltx.FileInfo{}, err
+	}
+	for level := 1; level <= SnapshotLevel; level++ {
 		info, err := r.MaxLTXFileInfo(ctx, level)
 		if err != nil {
 			return ltx.FileInfo{}, err
