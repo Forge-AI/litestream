@@ -308,6 +308,44 @@ func TestDB_ReleaseCoveredLocalL0(t *testing.T) {
 		require.True(t, os.IsNotExist(err))
 		require.FileExists(t, fix.db.LTXPath(0, newestMin, newestMax))
 	})
+
+	t.Run("LargeCoveredHeadIsCheckpointedPastAndReleased", func(t *testing.T) {
+		ctx := t.Context()
+		fix := openReleaseFixture(t)
+
+		_, err := fix.sqldb.ExecContext(ctx, `INSERT INTO t (body) VALUES (randomblob(2097152))`)
+		require.NoError(t, err)
+		require.NoError(t, fix.db.ResetLocalState(ctx))
+		require.NoError(t, fix.db.Sync(ctx))
+		headMin, headMax, err := fix.db.MaxLTX()
+		require.NoError(t, err)
+		head, err := os.Stat(fix.db.LTXPath(0, headMin, headMax))
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, head.Size(), int64(largeCoveredHeadBytes))
+		require.NoError(t, fix.db.Replica.Sync(ctx))
+		laneSnapshots := countLogMsg(t, fix.logs.Bytes(), "lane snapshot")
+
+		_, err = fix.db.Compact(ctx, 1)
+		require.NoError(t, err)
+		require.FileExists(t, fix.db.LTXPath(0, headMin, headMax))
+
+		require.NoError(t, fix.db.Sync(ctx))
+		nextMin, nextMax, err := fix.db.MaxLTX()
+		require.NoError(t, err)
+		require.Equal(t, headMax+1, nextMin)
+		next, err := os.Stat(fix.db.LTXPath(0, nextMin, nextMax))
+		require.NoError(t, err)
+		require.Less(t, next.Size(), int64(largeCoveredHeadBytes))
+		require.NoError(t, fix.db.Replica.Sync(ctx))
+
+		_, err = fix.db.Compact(ctx, 1)
+		require.NoError(t, err)
+		_, err = os.Stat(fix.db.LTXPath(0, headMin, headMax))
+		require.True(t, os.IsNotExist(err))
+		require.Equal(t, []string{filepath.Base(fix.db.LTXPath(0, nextMin, nextMax))}, localL0Names(t, fix.db))
+		require.Equal(t, laneSnapshots, countLogMsg(t, fix.logs.Bytes(), "lane snapshot"))
+		require.Equal(t, 1, countLogMsg(t, fix.logs.Bytes(), "checkpointed past a covered local l0 head so the next sync releases it"))
+	})
 }
 
 func TestStore_IdleDatabasesAfterReleaseMakeNoCallsAndKeepLocalL0(t *testing.T) {
