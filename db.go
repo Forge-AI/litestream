@@ -856,6 +856,35 @@ func (db *DB) releaseCoveredLocalL0(produced ltx.TXID) {
 		return
 	}
 	db.deleteCoveredLocalL0(0, covering)
+	db.checkpointPastLargeCoveredHead(covering)
+}
+
+const largeCoveredHeadBytes = 1 << 20
+
+func (db *DB) checkpointPastLargeCoveredHead(coveringTXID ltx.TXID) {
+	minTXID, maxTXID, err := db.MaxLTX()
+	if err != nil || minTXID == 0 || maxTXID > coveringTXID {
+		return
+	}
+	fi, err := os.Stat(db.LTXPath(0, minTXID, maxTXID))
+	if err != nil || fi.Size() < largeCoveredHeadBytes {
+		return
+	}
+	if !db.execSem.TryAcquire(1) {
+		return
+	}
+	defer db.execSem.Release(1)
+
+	db.mu.RLock()
+	lifetime := db.ctx
+	db.mu.RUnlock()
+	if err := db.checkpointLocked(lifetime, CheckpointModePassive); err != nil {
+		if !isSQLiteBusyError(err) && !isShutdownError(lifetime, err) {
+			db.Logger.Warn("checkpointing past a covered local l0 head failed; the database's next write releases it", "txid", uint64(maxTXID), "bytes", fi.Size(), "error", err)
+		}
+		return
+	}
+	db.Logger.Info("checkpointed past a covered local l0 head so the next sync releases it", "txid", uint64(maxTXID), "bytes", fi.Size())
 }
 
 func (db *DB) deleteCoveredLocalL0(minTXID, coveringTXID ltx.TXID) {
