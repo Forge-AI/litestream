@@ -88,10 +88,16 @@ func TestDB_StartupHandoverResumesTheFirstFrame(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = db.Close(context.Background()) })
+			if behind != 0 {
+				if err := db.SyncAndWait(ctx); !errors.Is(err, litestream.ErrHandoverBehindReplica) {
+					t.Fatalf("startup with an outdated claim must refuse: %v", err)
+				}
+				return
+			}
 			if err := db.SyncAndWait(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if pages, commit := shippedPages(t, db.LTXPath(0, pos.TXID+1, pos.TXID+1)); (pages == int(commit)) != (behind != 0) {
+			if pages, commit := shippedPages(t, db.LTXPath(0, pos.TXID+1, pos.TXID+1)); pages == int(commit) {
 				t.Fatalf("startup claim behind=%d shipped %d of %d pages", behind, pages, commit)
 			}
 			if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES (129, randomblob(4000))`); err != nil {
