@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -169,7 +171,7 @@ func requireRestoreMatches(t *testing.T, ctx context.Context, h handedOver) {
 	}
 	defer r.Close()
 
-	digest := `SELECT count(*), coalesce(sum(id), 0), coalesce(sum(length(body)), 0), hex(coalesce(max(body), x'')) FROM t`
+	digest := `SELECT count(*), coalesce(sum(id), 0), coalesce(sum(length(body)), 0), coalesce(group_concat(hex(body), ''), '') FROM (SELECT id, body FROM t ORDER BY id)`
 	var wantN, wantIDs, wantBytes int64
 	var wantLast string
 	if err := h.sqldb.QueryRowContext(ctx, digest).Scan(&wantN, &wantIDs, &wantBytes, &wantLast); err != nil {
@@ -289,6 +291,223 @@ func TestDB_HandoverWALEndResumesPastTheFramesTheClaimCovers(t *testing.T) {
 			if pages >= int(shipped.Commit) {
 				t.Fatalf("the first sync after the hand-over shipped %d of %d pages, a full snapshot", pages, shipped.Commit)
 			}
+			requireRestoreMatches(t, ctx, h)
+		})
+	}
+}
+
+// listRecorder counts the replica listings a database makes before its first
+// upload, the work a trusted hand-over claim must skip.
+type listRecorder struct {
+	*file.ReplicaClient
+	mu       sync.Mutex
+	early    int
+	lists    int
+	uploaded []ltx.TXID
+}
+
+func (c *listRecorder) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	c.mu.Lock()
+	c.lists++
+	if len(c.uploaded) == 0 {
+		c.early++
+	}
+	c.mu.Unlock()
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func (c *listRecorder) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	info, err := c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+	if err == nil && level == 0 {
+		c.mu.Lock()
+		c.uploaded = append(c.uploaded, minTXID, maxTXID)
+		c.mu.Unlock()
+	}
+	return info, err
+}
+
+func (c *listRecorder) listsBeforeUpload() (int, []ltx.TXID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.early, slices.Clone(c.uploaded)
+}
+
+type trustedLocal int
+
+const (
+	trustedLocalCarried trustedLocal = iota
+	trustedLocalMissing
+	trustedLocalStale
+)
+
+func (l trustedLocal) String() string {
+	return [...]string{"carried local chain", "no local chain", "stale local chain below the claim"}[l]
+}
+
+// handOverTrusted publishes a chain, lands its file at the same path with
+// `tail` commits past the claim, then opens a database claiming the chain's
+// end as trusted, with the local chain as `local` leaves it.
+func handOverTrusted(t *testing.T, ctx context.Context, local trustedLocal, tail func(sqldb *sql.DB)) (handedOver, *listRecorder) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db")
+	remote := file.NewReplicaClient(filepath.Join(dir, "replica"))
+
+	before := openHandoverPublisher(t, path, remote)
+	sqldb := openServerSQLDB(t, ctx, path)
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(dir, "stale-ltx")
+	for first := 1; first <= handoverRows; first += handoverRows / 2 {
+		insertHandoverRows(t, ctx, sqldb, first, handoverRows/2)
+		if err := before.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if first == 1 {
+			if err := os.CopyFS(stale, os.DirFS(before.LTXDir())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := before.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pos, err := before.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	testingutil.MustCloseSQLDB(t, sqldb)
+
+	switch local {
+	case trustedLocalMissing:
+		if err := os.RemoveAll(before.LTXDir()); err != nil {
+			t.Fatal(err)
+		}
+	case trustedLocalStale:
+		if err := os.RemoveAll(before.LTXDir()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(stale, before.LTXDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sqldb = openServerSQLDB(t, ctx, path)
+	t.Cleanup(func() { _ = sqldb.Close() })
+	if _, err := sqldb.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	tail(sqldb)
+
+	client := &listRecorder{ReplicaClient: remote}
+	db := testingutil.NewDB(t, path)
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	db.Replica.AutoRecoverEnabled = true
+	db.SetHandover(litestream.Handover{TXID: pos.TXID, Trusted: true})
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+	return handedOver{db: db, client: remote, sqldb: sqldb, txid: pos.TXID}, client
+}
+
+func requireGaplessReplica(t *testing.T, ctx context.Context, client *file.ReplicaClient) {
+	t.Helper()
+	itr, err := client.LTXFiles(ctx, 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer itr.Close()
+	var next ltx.TXID = 1
+	for itr.Next() {
+		if item := itr.Item(); item.MinTXID != next {
+			t.Fatalf("the replica's level 0 jumps from %s to %s", next-1, item.MinTXID)
+		} else {
+			next = item.MaxTXID + 1
+		}
+	}
+	if err := itr.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDB_TrustedHandoverListsNothingAndShipsFromTheClaim(t *testing.T) {
+	for _, local := range []trustedLocal{trustedLocalCarried, trustedLocalMissing, trustedLocalStale} {
+		t.Run(local.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			h, client := handOverTrusted(t, ctx, local, func(sqldb *sql.DB) {
+				insertHandoverRows(t, ctx, sqldb, handoverRows+1, 4)
+			})
+
+			proof, err := h.db.ProveHandover(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !proof.Continued || proof.TXID != uint64(h.txid) {
+				t.Fatalf("a trusted claim at %s must continue: %+v", h.txid, proof)
+			}
+			if got := h.db.Replica.Pos().TXID; got != h.txid {
+				t.Fatalf("a trusted claim left the replica position at %s, want the claim %s", got, h.txid)
+			}
+			pages, shipped := shipFirstSync(t, ctx, h)
+			if pages >= int(shipped.Commit) {
+				t.Fatalf("the first sync after a trusted claim shipped %d of %d pages, a full snapshot", pages, shipped.Commit)
+			}
+			early, uploaded := client.listsBeforeUpload()
+			if early != 0 {
+				t.Fatalf("a trusted claim listed the replica %d times before its first upload", early)
+			}
+			if want := []ltx.TXID{h.txid + 1, h.txid + 1}; !slices.Equal(uploaded, want) {
+				t.Fatalf("a trusted claim at %s uploaded %v, want %v", h.txid, uploaded, want)
+			}
+			requireGaplessReplica(t, ctx, h.client)
+			requireRestoreMatches(t, ctx, h)
+		})
+	}
+}
+
+func TestDB_TrustedHandoverShipsCommitsPastTheClaimInOrder(t *testing.T) {
+	for _, local := range []trustedLocal{trustedLocalCarried, trustedLocalMissing} {
+		t.Run(local.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			h, client := handOverTrusted(t, ctx, local, func(sqldb *sql.DB) {
+				for id := handoverRows + 1; id <= handoverRows+8; id++ {
+					insertHandoverRows(t, ctx, sqldb, id, 1)
+				}
+				if _, err := sqldb.ExecContext(ctx, `DELETE FROM t WHERE id <= 8`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := sqldb.ExecContext(ctx, `UPDATE t SET body = randomblob(3000) WHERE id % 16 = 0`); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if err := h.db.SyncAndWait(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for id := handoverRows + 9; id <= handoverRows+12; id++ {
+				insertHandoverRows(t, ctx, h.sqldb, id, 1)
+				if err := h.db.SyncAndWait(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			early, uploaded := client.listsBeforeUpload()
+			if early != 0 {
+				t.Fatalf("a trusted claim listed the replica %d times before its first upload", early)
+			}
+			want := []ltx.TXID{h.txid + 1, h.txid + 1}
+			for txID := h.txid + 2; txID <= h.txid+5; txID++ {
+				want = append(want, txID, txID)
+			}
+			if !slices.Equal(uploaded, want) {
+				t.Fatalf("a trusted claim at %s uploaded %v, want %v", h.txid, uploaded, want)
+			}
+			requireGaplessReplica(t, ctx, h.client)
 			requireRestoreMatches(t, ctx, h)
 		})
 	}

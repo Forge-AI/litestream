@@ -220,7 +220,7 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if db.IsOpen() {
 		status = "already_running"
 	} else {
-		db.SetHandover(Handover{TXID: ltx.TXID(req.HandoverTXID), WAL: req.HandoverWAL})
+		db.SetHandover(Handover{TXID: ltx.TXID(req.HandoverTXID), WAL: req.HandoverWAL, Trusted: req.HandoverTrusted})
 		db.BaseTXID = ltx.TXID(req.BaseTXID)
 		if err := s.store.EnableDB(ctx, expandedPath); err != nil {
 			db.SetHandover(Handover{})
@@ -393,11 +393,12 @@ func writeJSONError(w http.ResponseWriter, status int, message string, details i
 
 // StartRequest is the request body for the /start endpoint.
 type StartRequest struct {
-	Path         string `json:"path"`
-	Timeout      int    `json:"timeout,omitempty"`
-	HandoverTXID uint64 `json:"handover_txid,omitempty"`
-	HandoverWAL  WALEnd `json:"handover_wal"`
-	BaseTXID     uint64 `json:"base_txid,omitempty"`
+	Path            string `json:"path"`
+	Timeout         int    `json:"timeout,omitempty"`
+	HandoverTXID    uint64 `json:"handover_txid,omitempty"`
+	HandoverWAL     WALEnd `json:"handover_wal"`
+	HandoverTrusted bool   `json:"handover_trusted,omitempty"`
+	BaseTXID        uint64 `json:"base_txid,omitempty"`
 }
 
 // StartResponse is the response body for the /start endpoint.
@@ -669,6 +670,7 @@ type RegisterDatabaseRequest struct {
 	Head                 string `json:"head,omitempty"`
 	HandoverTXID         uint64 `json:"handover_txid,omitempty"`
 	HandoverWAL          WALEnd `json:"handover_wal"`
+	HandoverTrusted      bool   `json:"handover_trusted,omitempty"`
 	BaseTXID             uint64 `json:"base_txid,omitempty"`
 	ReplicatedTXID       uint64 `json:"replicated_txid,omitempty"`
 	MonitorIntervalMS    int64  `json:"monitor_interval_ms,omitempty"`
@@ -688,6 +690,7 @@ type RegisterDrivenRequest struct {
 	Head             string `json:"head,omitempty"`
 	HandoverTXID     uint64 `json:"handover_txid,omitempty"`
 	HandoverWAL      WALEnd `json:"handover_wal"`
+	HandoverTrusted  bool   `json:"handover_trusted,omitempty"`
 	BaseTXID         uint64 `json:"base_txid,omitempty"`
 	ReplicatedTXID   uint64 `json:"replicated_txid,omitempty"`
 	Retention        *bool  `json:"retention,omitempty"`
@@ -765,7 +768,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	db.BaseTXID = ltx.TXID(req.BaseTXID)
 	if req.HandoverTXID != 0 {
-		db.SetHandover(Handover{TXID: ltx.TXID(req.HandoverTXID), WAL: req.HandoverWAL})
+		db.SetHandover(Handover{TXID: ltx.TXID(req.HandoverTXID), WAL: req.HandoverWAL, Trusted: req.HandoverTrusted})
 	}
 
 	if req.MonitorIntervalMS > 0 {
@@ -871,7 +874,7 @@ func (s *Server) handleRegisterDriven(w http.ResponseWriter, r *http.Request) {
 		db.RetentionEnabled = *req.Retention
 	}
 	if req.HandoverTXID != 0 {
-		db.SetHandover(Handover{TXID: ltx.TXID(req.HandoverTXID), WAL: req.HandoverWAL})
+		db.SetHandover(Handover{TXID: ltx.TXID(req.HandoverTXID), WAL: req.HandoverWAL, Trusted: req.HandoverTrusted})
 	}
 	replica := NewReplica(db)
 	replica.Client = client

@@ -783,9 +783,10 @@ type CompactionLevelConfig struct {
 
 // DBConfig represents the configuration for a single database or directory of databases.
 type DBConfig struct {
-	HandoverTXID uint64            `yaml:"handover-txid"`
-	HandoverWAL  litestream.WALEnd `yaml:"handover-wal"`
-	BaseTXID     uint64            `yaml:"base-txid"`
+	HandoverTXID    uint64            `yaml:"handover-txid"`
+	HandoverWAL     litestream.WALEnd `yaml:"handover-wal"`
+	HandoverTrusted bool              `yaml:"handover-trusted"`
+	BaseTXID        uint64            `yaml:"base-txid"`
 
 	Path               string         `yaml:"path"`
 	Dir                string         `yaml:"dir"`       // Directory to scan for databases
@@ -824,7 +825,7 @@ func NewDBFromConfig(dbc *DBConfig) (*litestream.DB, error) {
 
 	// Initialize database with given path.
 	db := litestream.NewDB(configPath)
-	db.SetHandover(litestream.Handover{TXID: ltx.TXID(dbc.HandoverTXID), WAL: dbc.HandoverWAL})
+	db.SetHandover(litestream.Handover{TXID: ltx.TXID(dbc.HandoverTXID), WAL: dbc.HandoverWAL, Trusted: dbc.HandoverTrusted})
 	db.BaseTXID = ltx.TXID(dbc.BaseTXID)
 
 	// Override default database settings if specified in configuration.

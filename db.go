@@ -82,6 +82,7 @@ type DB struct {
 	syncDiag    diagState
 	moved       atomic.Int64
 	handover    handoverClaim
+	trustedTXID atomic.Uint64 // the txid a trusted claim says the replica ends at
 	baseDropped atomic.Bool
 	cuts        cuts
 
@@ -306,6 +307,10 @@ type syncState struct {
 type Handover struct {
 	TXID ltx.TXID
 	WAL  WALEnd
+
+	// Trusted says the replica ends at TXID and the file holds its state
+	// there, so the database ships from TXID+1 without listing the replica.
+	Trusted bool
 }
 
 type WALEnd struct {
@@ -794,6 +799,7 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 	db.mu.Lock()
 	db.syncState.handover = Handover{}
 	db.handover = handoverClaim{}
+	db.trustedTXID.Store(0)
 	db.mu.Unlock()
 
 	db.Logger.Info("local state reset complete, next sync will create fresh snapshot")
@@ -939,12 +945,14 @@ func (db *DB) deleteCoveredLocalL0(minTXID, coveringTXID ltx.TXID) {
 	}
 }
 
-// MaxLTX returns the last LTX file written to level 0 past BaseTXID, or a
-// minTXID of 0 and BaseTXID itself when level 0 holds none.
+// MaxLTX returns the last LTX file written to level 0 past BaseTXID and any
+// trusted hand-over claim, or a minTXID of 0 and that floor itself when level
+// 0 holds none.
 func (db *DB) MaxLTX() (minTXID, maxTXID ltx.TXID, err error) {
+	trusted := ltx.TXID(db.trustedTXID.Load())
 	ents, err := os.ReadDir(db.LTXLevelDir(0))
 	if os.IsNotExist(err) {
-		return 0, db.BaseTXID, nil
+		return 0, max(db.BaseTXID, trusted), nil
 	} else if err != nil {
 		return 0, 0, err
 	}
@@ -957,6 +965,9 @@ func (db *DB) MaxLTX() (minTXID, maxTXID ltx.TXID, err error) {
 		} else if max > maxTXID {
 			minTXID, maxTXID = min, max
 		}
+	}
+	if maxTXID < trusted {
+		return 0, trusted, nil
 	}
 	return minTXID, maxTXID, nil
 }
@@ -1160,6 +1171,9 @@ func (db *DB) Open() (err error) {
 	db.ctx, db.cancel = context.WithCancel(context.Background())
 	db.closing = false
 	db.mu.Unlock()
+	if db.trustedTXID.Swap(0) != 0 {
+		db.invalidatePosCache()
+	}
 
 	// Close deletes the per-database series, so recreate them.
 	db.initMetrics()
@@ -2199,6 +2213,9 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	} else if err != nil {
 		return fmt.Errorf("get database position: %w", err)
 	}
+	if claim := db.handover.claim; claim.Trusted && claim.TXID != 0 {
+		return db.trustHandover(claim.TXID, dbPos)
+	}
 
 	// Get replica position from remote
 	db.setSyncDiagPhase(diagPhaseInitReplicaList)
@@ -2313,6 +2330,39 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 		"min_txid", minTXID,
 		"max_txid", maxTXID)
 
+	return nil
+}
+
+// trustHandover takes a trusted claim's txid as the replica's end without
+// listing the replica. Local upload files past the claim hold commits the file
+// took since, so they ship from claimed+1. A local chain ending before the
+// claim belongs to an older copy of the file, so it goes and the claim becomes
+// the local floor the next sync numbers from.
+func (db *DB) trustHandover(claimed ltx.TXID, dbPos ltx.Pos) error {
+	if db.Replica.AutoRecoverEnabled {
+		db.setSyncDiagPhase(diagPhaseInitUploadFiles)
+		if err := db.verifyUploadFiles(max(claimed, db.BaseTXID)); db.recoversFrom(err) {
+			if dbPos, err = db.discardUploadFiles(err); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return fmt.Errorf("verify upload files: %w", err)
+		}
+	}
+	if dbPos.TXID < claimed {
+		l0Dir := db.LTXLevelDir(0)
+		db.setSyncDiagPhase(diagPhaseInitReplicaCleanup)
+		if err := os.RemoveAll(l0Dir); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove L0 directory: %w", err)
+		}
+		if err := internal.MkdirAll(l0Dir, db.dirInfo); err != nil {
+			return fmt.Errorf("recreate L0 directory: %w", err)
+		}
+	}
+	db.trustedTXID.Store(uint64(claimed))
+	db.invalidatePosCache()
+	db.Replica.SetPos(ltx.Pos{TXID: claimed})
+	db.Logger.Info("trusted hand-over claim", "claimed_txid", claimed, "local_txid", dbPos.TXID)
 	return nil
 }
 

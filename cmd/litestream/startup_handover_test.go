@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/superfly/ltx"
@@ -19,9 +20,37 @@ import (
 	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
+type startupListCounter struct {
+	litestream.ReplicaClient
+	mu       sync.Mutex
+	early    int
+	uploaded bool
+}
+
+func (c *startupListCounter) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	c.mu.Lock()
+	if !c.uploaded {
+		c.early++
+	}
+	c.mu.Unlock()
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func (c *startupListCounter) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	info, err := c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+	c.mu.Lock()
+	c.uploaded = c.uploaded || err == nil
+	c.mu.Unlock()
+	return info, err
+}
+
 func TestDB_StartupHandoverResumesTheFirstFrame(t *testing.T) {
-	for _, behind := range []ltx.TXID{0, 1} {
-		t.Run(fmt.Sprintf("behind=%d", behind), func(t *testing.T) {
+	for _, claim := range []struct {
+		behind  ltx.TXID
+		trusted bool
+	}{{0, false}, {1, false}, {0, true}} {
+		behind := claim.behind
+		t.Run(fmt.Sprintf("behind=%d/trusted=%t", behind, claim.trusted), func(t *testing.T) {
 			ctx := t.Context()
 			dir := t.TempDir()
 			path := filepath.Join(dir, "db")
@@ -73,8 +102,8 @@ func TestDB_StartupHandoverResumesTheFirstFrame(t *testing.T) {
 			}
 
 			config, err := main.ParseConfig(strings.NewReader(fmt.Sprintf(
-				"dbs:\n  - path: %q\n    handover-txid: %d\n    monitor-interval: 0s\n    replica:\n      type: file\n      path: %q\n",
-				path, pos.TXID-behind, client.Path())), false)
+				"dbs:\n  - path: %q\n    handover-txid: %d\n    handover-trusted: %t\n    monitor-interval: 0s\n    replica:\n      type: file\n      path: %q\n",
+				path, pos.TXID-behind, claim.trusted, client.Path())), false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -84,6 +113,8 @@ func TestDB_StartupHandoverResumesTheFirstFrame(t *testing.T) {
 			}
 			db.Replica.MonitorEnabled = false
 			db.CheckpointInterval = 0
+			counted := &startupListCounter{ReplicaClient: db.Replica.Client}
+			db.Replica.Client = counted
 			if err := db.Open(); err != nil {
 				t.Fatal(err)
 			}
@@ -96,6 +127,12 @@ func TestDB_StartupHandoverResumesTheFirstFrame(t *testing.T) {
 			}
 			if err := db.SyncAndWait(ctx); err != nil {
 				t.Fatal(err)
+			}
+			counted.mu.Lock()
+			early := counted.early
+			counted.mu.Unlock()
+			if early != 0 && claim.trusted {
+				t.Fatalf("a trusted startup claim listed the replica %d times before its first upload", early)
 			}
 			if pages, commit := shippedPages(t, db.LTXPath(0, pos.TXID+1, pos.TXID+1)); pages == int(commit) {
 				t.Fatalf("startup claim behind=%d shipped %d of %d pages", behind, pages, commit)
