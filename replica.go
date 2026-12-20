@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/superfly/ltx"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/benbjohnson/litestream/internal"
@@ -419,15 +420,23 @@ func (r *Replica) maxL0FileInfoFrom(ctx context.Context, anchor ltx.TXID) (ltx.F
 }
 
 func (r *Replica) maxRestorableLTXFileInfo(ctx context.Context) (ltx.FileInfo, error) {
-	latest, err := r.maxL0FileInfo(ctx)
-	if err != nil {
+	infos := make([]ltx.FileInfo, SnapshotLevel+1)
+	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() (err error) {
+		infos[0], err = r.maxL0FileInfo(ctx)
+		return err
+	})
+	for level := 1; level <= SnapshotLevel; level++ {
+		g.Go(func() (err error) {
+			infos[level], err = r.MaxLTXFileInfo(ctx, level)
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
 		return ltx.FileInfo{}, err
 	}
-	for level := 1; level <= SnapshotLevel; level++ {
-		info, err := r.MaxLTXFileInfo(ctx, level)
-		if err != nil {
-			return ltx.FileInfo{}, err
-		}
+	latest := infos[0]
+	for _, info := range infos[1:] {
 		if info.MaxTXID > latest.MaxTXID {
 			latest = info
 		}
