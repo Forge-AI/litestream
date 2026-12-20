@@ -232,7 +232,7 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if req.HandoverTXID != 0 && db.HandoverClaimed() {
 		proof, err := db.ProveHandover(ctx)
 		if err != nil {
-			writeJSONError(w, handoverErrorStatus(err), err.Error(), nil)
+			writeJSONError(w, http.StatusInternalServerError, err.Error(), nil)
 			return
 		}
 		handover = &proof
@@ -803,7 +803,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if req.HandoverTXID != 0 {
 		proof, err := db.ProveHandover(s.ctx)
 		if err != nil {
-			writeJSONError(w, handoverErrorStatus(err), fmt.Sprintf("failed to prove hand-over: %v", err), nil)
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to prove hand-over: %v", err), nil)
 			return
 		}
 		handover = &proof
@@ -897,7 +897,7 @@ func (s *Server) handleRegisterDriven(w http.ResponseWriter, r *http.Request) {
 	if req.HandoverTXID != 0 {
 		proof, err := db.ProveHandover(s.ctx)
 		if err != nil {
-			writeJSONError(w, handoverErrorStatus(err), fmt.Sprintf("failed to prove hand-over: %v", err), nil)
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to prove hand-over: %v", err), nil)
 			return
 		}
 		handover = &proof
@@ -908,13 +908,6 @@ func (s *Server) handleRegisterDriven(w http.ResponseWriter, r *http.Request) {
 		Path:     expandedPath,
 		Handover: handover,
 	})
-}
-
-func handoverErrorStatus(err error) int {
-	if errors.Is(err, ErrHandoverBehindReplica) {
-		return http.StatusConflict
-	}
-	return http.StatusInternalServerError
 }
 
 func (s *Server) handleUnregister(w http.ResponseWriter, r *http.Request) {

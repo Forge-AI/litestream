@@ -28,7 +28,7 @@ Storage Layer             → ReplicaClient implementations
 
 ### Refresh local replication state in the DB layer
 
-`DB.checkDatabaseBehindReplica` compares the local position with the highest restorable remote transaction identifier (TXID) before replica monitoring starts. A non-zero handover claim behind that TXID refuses registration with HTTP `409` and stays claimed until the caller unregisters it and restores from the replica head. Without a claim, the database can adopt the remote baseline, clearing its local L0 cache and downloading the newest remote file using an atomic write. `Replica.Restore` reconstructs a SQLite database from replica storage. See [`db.go`](../db.go) and [`replica.go`](../replica.go).
+`DB.checkDatabaseBehindReplica` compares the latest local and remote L0 positions before replica monitoring starts. When the remote position is ahead, the DB clears its local L0 cache, invalidates the cached position, and downloads the newest remote L0 file using an atomic write. `Replica.Restore` handles reconstruction of a SQLite database from replica storage. See [`db.go`](../db.go) and [`replica.go`](../replica.go).
 
 ## Atomic File Operations
 

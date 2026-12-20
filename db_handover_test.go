@@ -214,19 +214,23 @@ func TestDB_HandoverTXIDResumesTheTruncatedWAL(t *testing.T) {
 	}
 }
 
-func TestDB_HandoverTXIDBehindTheReplicaRefuses(t *testing.T) {
+func TestDB_HandoverTXIDBehindTheReplicaSnapshots(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	h := handOver(t, ctx, 4, 1)
 
-	for range 2 {
-		if _, err := h.db.ProveHandover(ctx); !errors.Is(err, litestream.ErrHandoverBehindReplica) {
-			t.Fatalf("a claim behind the replicated position %s must refuse: %v", h.txid, err)
-		}
-		if err := h.db.SyncAndWait(ctx); !errors.Is(err, litestream.ErrHandoverBehindReplica) {
-			t.Fatalf("a refused claim must keep refusing sync: %v", err)
-		}
+	proof, err := h.db.ProveHandover(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if proof.Continued || proof.TXID != uint64(h.txid) {
+		t.Fatalf("a claim behind the replicated position %s must not continue: %+v", h.txid, proof)
+	}
+	pages, shipped := shipFirstSync(t, ctx, h)
+	if pages != int(shipped.Commit) {
+		t.Fatalf("a refused claim must snapshot; the first sync shipped %d of %d pages", pages, shipped.Commit)
+	}
+	requireRestoreMatches(t, ctx, h)
 }
 
 func TestDB_HandoverWALEndResumesPastTheFramesTheClaimCovers(t *testing.T) {

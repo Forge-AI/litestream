@@ -346,6 +346,7 @@ func (db *DB) ProveHandover(ctx context.Context) (HandoverProof, error) {
 		err = fmt.Errorf("prove hand-over: database file missing: %s", db.path)
 	}
 	if err != nil {
+		db.SetHandover(Handover{})
 		return HandoverProof{}, err
 	}
 	db.applySyncExecutor(exec, false)
@@ -2203,9 +2204,6 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	replicaInfo, err := db.Replica.maxRestorableLTXFileInfo(ctx)
 	if err != nil {
 		return fmt.Errorf("get replica position: %w", err)
-	}
-	if claimed := db.handover.claim.TXID; claimed != 0 && replicaInfo.MaxTXID > claimed {
-		return fmt.Errorf("%w: claimed=%s replica=%s", ErrHandoverBehindReplica, claimed, replicaInfo.MaxTXID)
 	}
 	if db.Replica.AutoRecoverEnabled {
 		db.setSyncDiagPhase(diagPhaseInitUploadFiles)
