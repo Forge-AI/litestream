@@ -16,6 +16,10 @@ const (
 	HeadMoving = "moving"
 	HeadRest   = 10 * time.Second
 
+	// HeadClosedPrefix starts the head a clean close writes, followed by the
+	// txid the replica ends at as 16 lowercase hex digits.
+	HeadClosedPrefix = "closed-"
+
 	headSweepInterval = time.Second
 	headSweepWrites   = 16
 )
@@ -181,10 +185,22 @@ func SweepHeads(ctx context.Context, now time.Time) {
 	heads.sweep(ctx, now)
 }
 
-func (r *Replica) restHeld(ctx context.Context) error {
+func (r *Replica) closeHead(ctx context.Context) error {
+	client, ok := r.headClient()
+	if !ok {
+		return nil
+	}
 	if err := r.lockSync(ctx); err != nil {
 		return err
 	}
 	defer r.syncSem.Release(1)
-	return r.rest(ctx)
+	text := fmt.Sprintf("%s%016x", HeadClosedPrefix, uint64(r.Pos().TXID))
+	if err := client.WriteHead(ctx, r.HeadKey, []byte(text)); err != nil {
+		return fmt.Errorf("write head: %w", err)
+	}
+	r.head.mu.Lock()
+	r.head.moving = false
+	r.head.mu.Unlock()
+	heads.remove(r)
+	return nil
 }

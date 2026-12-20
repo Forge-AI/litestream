@@ -1250,8 +1250,10 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	if db.Replica != nil {
 		if db.db != nil {
 			if e := db.syncReplicaWithRetry(ctx); e == nil {
-				if e := db.Replica.restHeld(ctx); e != nil && err == nil {
-					err = e
+				// A failed local sync may have left commits the replica lacks,
+				// so only a close that shipped everything says closed.
+				if err == nil {
+					err = db.Replica.closeHead(ctx)
 				}
 			} else if err == nil {
 				err = e
