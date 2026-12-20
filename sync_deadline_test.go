@@ -93,8 +93,8 @@ func TestStore_SyncDeadlineNamesInitializationAtAnyDatabaseCount(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("deadline was silent while initialization held the database lock")
 			}
-			if got := client.calls.Load(); got != 1 {
-				t.Fatalf("replica calls while blocked = %d, want 1 at N=%d", got, n)
+			if got, want := client.calls.Load(), int64(SnapshotLevel+1); got != want {
+				t.Fatalf("replica calls while blocked = %d, want one per level (%d) at N=%d", got, want, n)
 			}
 		})
 	}
