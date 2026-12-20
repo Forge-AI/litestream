@@ -1567,6 +1567,11 @@ func (db *DB) init(ctx context.Context) (err error) {
 		return err
 	}
 
+	// Before ensureWALExists, whose write would start a WAL the claim never saw.
+	if err := db.checkTrustedWAL(); err != nil {
+		return fmt.Errorf("check trusted hand-over: %w", err)
+	}
+
 	// Ensure WAL has at least one frame in it.
 	db.setSyncDiagPhase(diagPhaseInitEnsureWAL)
 	if err := db.ensureWALExists(ctx); err != nil {
@@ -2330,6 +2335,30 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 		"min_txid", minTXID,
 		"max_txid", maxTXID)
 
+	return nil
+}
+
+// checkTrustedWAL refuses a trusted claim once the WAL no longer carries the
+// salt the claim names. A restart since the claim can drop frames holding
+// commits past it that no sync has read, and the resume cannot tell. A WAL
+// without a header reads as salt 0, which a claim on an empty WAL names.
+func (db *DB) checkTrustedWAL() error {
+	claim := db.handover.claim
+	if db.Replica == nil || !claim.Trusted || claim.TXID == 0 {
+		return nil
+	}
+	var salt uint64
+	hdr, err := readWALHeader(db.WALPath())
+	switch {
+	case err == nil:
+		salt = binary.BigEndian.Uint64(hdr[16:])
+	case os.IsNotExist(err), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+	default:
+		return fmt.Errorf("read wal header: %w", err)
+	}
+	if salt != claim.WAL.Salt {
+		return fmt.Errorf("%w: claimed salt=%016x wal salt=%016x", ErrHandoverWALRestarted, claim.WAL.Salt, salt)
+	}
 	return nil
 }
 

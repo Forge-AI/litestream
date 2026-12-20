@@ -241,7 +241,8 @@ func TestServer_TrustedHandoverListsNothingAndShipsFromTheClaim(t *testing.T) {
 			require.NoError(t, server.Start())
 			t.Cleanup(func() { _ = server.Close() })
 
-			body := fmt.Sprintf(`{"path":%q,"replica_url":%q,"head":%q,"handover_txid":%d,"handover_trusted":true}`, landed, replicaURL, head, claim)
+			end := walEndPastTheLanding(t, landed)
+			body := fmt.Sprintf(`{"path":%q,"replica_url":%q,"head":%q,"handover_txid":%d,"handover_wal":{"salt":%d,"frames":%d},"handover_trusted":true}`, landed, replicaURL, head, claim, end.Salt, end.Frames)
 			var proof *litestream.HandoverProof
 			if route == "/start" {
 				var started litestream.StartResponse
@@ -272,6 +273,87 @@ func TestServer_TrustedHandoverListsNothingAndShipsFromTheClaim(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, fmt.Sprintf("%s%016x", litestream.HeadClosedPrefix, uint64(db.Replica.Pos().TXID)), string(text))
 			requireRestoredRows(t, ctx, remote, app)
+		})
+	}
+}
+
+func replicaFiles(t *testing.T, root string) map[string]string {
+	t.Helper()
+	contents := make(map[string]string)
+	require.NoError(t, filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		contents[path] = string(data)
+		return err
+	}))
+	return contents
+}
+
+func TestServer_TrustedHandoverRefusesAWALRestartedSinceTheClaim(t *testing.T) {
+	for _, route := range []string{"/register", "/register-driven", "/start"} {
+		t.Run(route, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			landed := filepath.Join(dir, "incoming.db")
+			remote, claim := landTrustedCopy(t, ctx, dir, landed)
+			replicaURL, counted := listCountURL(t, remote.Path())
+			head := filepath.Join(remote.Path(), "head")
+
+			app := openServerSQLDB(t, ctx, landed)
+			t.Cleanup(func() { _ = app.Close() })
+			commitPastTheClaim(t, ctx, app, 129)
+			end := walEndPastTheLanding(t, landed)
+			require.NotZero(t, end.Salt)
+			var busy, frames, folded int
+			require.NoError(t, app.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &folded))
+			require.Equal(t, frames, folded, "the checkpoint must fold every frame so the next commit restarts the wal")
+			insertHandoverRows(t, ctx, app, 140, 1)
+			restarted := walEndPastTheLanding(t, landed)
+			require.NotEqual(t, end.Salt, restarted.Salt, "the commit after the checkpoint must restart the wal")
+			before := replicaFiles(t, remote.Path())
+
+			store := litestream.NewStore(nil, litestream.CompactionLevels{{Level: 0}})
+			store.CompactionMonitorEnabled = false
+			require.NoError(t, store.Open(ctx))
+			t.Cleanup(func() { _ = store.Close(ctx) })
+			if route == "/start" {
+				stopped := litestream.NewDB(landed)
+				stopped.SyncDriven = true
+				stopped.Replica = litestream.NewReplicaWithClient(stopped, counted)
+				stopped.Replica.HeadKey = head
+				_, err := store.RegisterDB(stopped)
+				require.NoError(t, err)
+				require.NoError(t, store.DisableDB(ctx, landed))
+			}
+			server := litestream.NewServer(store)
+			server.SocketPath = testSocketPath(t)
+			require.NoError(t, server.Start())
+			t.Cleanup(func() { _ = server.Close() })
+
+			body := fmt.Sprintf(`{"path":%q,"replica_url":%q,"head":%q,"handover_txid":%d,"handover_wal":{"salt":%d,"frames":%d},"handover_trusted":true}`, landed, replicaURL, head, claim, end.Salt, end.Frames)
+			response, err := newSocketClient(t, server.SocketPath).Post("http://localhost"+route, "application/json", strings.NewReader(body))
+			require.NoError(t, err)
+			defer response.Body.Close()
+			require.Equal(t, http.StatusConflict, response.StatusCode)
+			var refused litestream.ErrorResponse
+			require.NoError(t, json.NewDecoder(response.Body).Decode(&refused))
+			require.Contains(t, refused.Error, litestream.ErrHandoverWALRestarted.Error())
+			require.Contains(t, refused.Error, fmt.Sprintf("claimed salt=%016x wal salt=%016x", end.Salt, restarted.Salt))
+
+			db := store.FindDB(landed)
+			require.NotNil(t, db)
+			for range 2 {
+				_, err := db.ProveHandover(ctx)
+				require.ErrorIs(t, err, litestream.ErrHandoverWALRestarted)
+				require.ErrorIs(t, db.SyncAndWait(ctx), litestream.ErrHandoverWALRestarted)
+			}
+			require.NoError(t, store.UnregisterDB(ctx, landed))
+			require.Equal(t, before, replicaFiles(t, remote.Path()), "the refused claim changed the replica")
+			early, uploaded := counted.listsBeforeUpload()
+			require.Zero(t, early, "the refused claim listed the replica")
+			require.Empty(t, uploaded, "the refused claim uploaded")
 		})
 	}
 }
@@ -312,7 +394,8 @@ func TestServer_TrustedHandoverListsNothingAtAnyDatabaseCount(t *testing.T) {
 				var replicaURL string
 				replicaURL, counted[i] = listCountURL(t, bucket)
 				var registered litestream.RegisterDatabaseResponse
-				postJSON(t, client, "/register-driven", fmt.Sprintf(`{"path":%q,"replica_url":%q,"handover_txid":%d,"handover_trusted":true}`, paths[i], replicaURL, claim), &registered)
+				end := walEndPastTheLanding(t, paths[i])
+				postJSON(t, client, "/register-driven", fmt.Sprintf(`{"path":%q,"replica_url":%q,"handover_txid":%d,"handover_wal":{"salt":%d,"frames":%d},"handover_trusted":true}`, paths[i], replicaURL, claim, end.Salt, end.Frames), &registered)
 				require.Equal(t, &litestream.HandoverProof{Continued: true, TXID: uint64(claim)}, registered.Handover)
 			}
 			for i := range n {

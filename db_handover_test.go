@@ -407,12 +407,25 @@ func handOverTrusted(t *testing.T, ctx context.Context, local trustedLocal, tail
 	db.Replica = litestream.NewReplicaWithClient(db, client)
 	db.Replica.MonitorEnabled = false
 	db.Replica.AutoRecoverEnabled = true
-	db.SetHandover(litestream.Handover{TXID: pos.TXID, Trusted: true})
+	db.SetHandover(litestream.Handover{TXID: pos.TXID, WAL: walEndPastTheLanding(t, path), Trusted: true})
 	if err := db.Open(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close(context.Background()) })
 	return handedOver{db: db, client: remote, sqldb: sqldb, txid: pos.TXID}, client
+}
+
+// walEndPastTheLanding is the WAL end a trusted claim names for a landing
+// whose WAL was empty at the claim: frame 0 of the generation the first commit
+// past the claim started, or the zero end while nothing has written one.
+func walEndPastTheLanding(t *testing.T, path string) litestream.WALEnd {
+	t.Helper()
+	if fi, err := os.Stat(path + "-wal"); os.IsNotExist(err) || (err == nil && fi.Size() == 0) {
+		return litestream.WALEnd{}
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return litestream.WALEnd{Salt: binary.BigEndian.Uint64(walSalt(t, path+"-wal"))}
 }
 
 func requireGaplessReplica(t *testing.T, ctx context.Context, client *file.ReplicaClient) {

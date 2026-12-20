@@ -40,6 +40,7 @@ var (
 	ErrLTXMissing            = errors.New("ltx file missing")
 	ErrDiskFull              = errors.New("disk full")
 	ErrHandoverBehindReplica = errors.New("replica advanced past handover claim; restore from replica head")
+	ErrHandoverWALRestarted  = errors.New("wal restarted since trusted handover claim; restore from replica head")
 )
 
 // LTXError provides detailed context for LTX file errors with recovery hints.

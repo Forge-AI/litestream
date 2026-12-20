@@ -914,7 +914,7 @@ func (s *Server) handleRegisterDriven(w http.ResponseWriter, r *http.Request) {
 }
 
 func handoverErrorStatus(err error) int {
-	if errors.Is(err, ErrHandoverBehindReplica) {
+	if errors.Is(err, ErrHandoverBehindReplica) || errors.Is(err, ErrHandoverWALRestarted) {
 		return http.StatusConflict
 	}
 	return http.StatusInternalServerError
