@@ -423,7 +423,11 @@ func (r *Replica) maxRestorableLTXFileInfo(ctx context.Context) (ltx.FileInfo, e
 	if err != nil {
 		return ltx.FileInfo{}, err
 	}
-	for level := 1; level <= SnapshotLevel; level++ {
+	lowestLevelThatCanPassLevelZero := 1
+	if latest.MaxTXID != 0 {
+		lowestLevelThatCanPassLevelZero = SnapshotLevel
+	}
+	for level := lowestLevelThatCanPassLevelZero; level <= SnapshotLevel; level++ {
 		info, err := r.MaxLTXFileInfo(ctx, level)
 		if err != nil {
 			return ltx.FileInfo{}, err

@@ -2419,3 +2419,60 @@ func TestDB_Monitor_LogsContextErrorFromReplicaClient(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestDB_ACompactedFileNeverPassesTheNewestTransactionItsSourceLevelHoldsInTheReplica(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.Replica = litestream.NewReplicaWithClient(db, file.NewReplicaClient(filepath.Join(dir, "replica")))
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	sqldb := testingutil.MustOpenSQLDB(t, db.Path())
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	for write := range 5 {
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t DEFAULT VALUES`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if write >= 3 {
+			continue
+		}
+		if err := db.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploaded, err := db.Replica.MaxLTXFileInfo(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pos.TXID <= uploaded.MaxTXID {
+		t.Fatalf("the fixture must leave the database at %s ahead of the replica's level 0 at %s", pos.TXID, uploaded.MaxTXID)
+	}
+
+	for level := 1; level < litestream.SnapshotLevel; level++ {
+		compacted, err := db.Compact(ctx, level)
+		if err != nil {
+			t.Fatalf("compact into level %d: %v", level, err)
+		}
+		source, err := db.Replica.MaxLTXFileInfo(ctx, level-1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if compacted.MaxTXID > source.MaxTXID {
+			t.Fatalf("level %d holds a file through %s and the replica's level %d ends at %s, want no compacted file past its source level", level, compacted.MaxTXID, level-1, source.MaxTXID)
+		}
+	}
+}

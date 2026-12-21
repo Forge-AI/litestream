@@ -26,8 +26,7 @@ import (
 	"github.com/superfly/ltx"
 )
 
-func TestServer_DatabasesOpenedBySyncAloneDoNoWorkWhileIdle(t *testing.T) {
-	lists := map[int]int64{}
+func TestServer_DatabasesOpenedBySyncAloneDoNoWorkWhileIdleAndReopenOnThreeListings(t *testing.T) {
 	for _, n := range []int{1, 1000} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -54,10 +53,10 @@ func TestServer_DatabasesOpenedBySyncAloneDoNoWorkWhileIdle(t *testing.T) {
 					t.Fatalf("the store holds %d of %d databases nobody synced, want none", held, n)
 				}
 				dbs := make([]*DB, n)
+				positions := make([]uint64, n)
 				for i, db := range seeded {
-					db.mustSync(t, server, 0)
+					positions[i] = db.mustSync(t, server, 0).ReplicatedTXID
 					dbs[i] = server.store.FindDB(db.path)
-					lists[n] += db.client.lists.Load()
 				}
 				calls := func() (sum int64) {
 					for _, db := range seeded {
@@ -84,14 +83,34 @@ func TestServer_DatabasesOpenedBySyncAloneDoNoWorkWhileIdle(t *testing.T) {
 				if monitors := monitorGoroutines(t); monitors != 0 {
 					t.Errorf("%d databases a sync opened run %d monitor goroutines, want none", n, monitors)
 				}
+
+				listed := func() (sum int64) {
+					for _, db := range seeded {
+						sum += db.client.lists.Load()
+					}
+					return sum
+				}
+				for route, open := range map[string]func(*unregisteredDB, uint64){
+					"/sync":            func(*unregisteredDB, uint64) {},
+					"/register-driven": func(db *unregisteredDB, position uint64) { db.registerDriven(t, server, position) },
+				} {
+					for _, db := range seeded {
+						db.unregister(t, server)
+					}
+					closed := listed()
+					for i, db := range seeded {
+						open(db, positions[i])
+						db.mustSync(t, server, positions[i])
+					}
+					if reopened := listed() - closed; reopened != 3*int64(n) {
+						t.Errorf("%d databases reopened through %s listed their replicas %d times, want 3 each: level 0 from its position, the snapshot level, and level 0 again at the first sync", n, route, reopened)
+					}
+				}
 				if err := store.Close(context.Background()); err != nil {
 					t.Fatal(err)
 				}
 			})
 		})
-	}
-	if lists[1000] != 1000*lists[1] {
-		t.Errorf("1,000 databases listed their replicas %d times to open and one listed its replica %d times, want exactly 1,000 times as many", lists[1000], lists[1])
 	}
 }
 
@@ -409,6 +428,16 @@ func (db *unregisteredDB) walEnd(t testing.TB) WALEnd {
 	return WALEnd{
 		Salt:   binary.BigEndian.Uint64(wal[16:]),
 		Frames: uint32((len(wal) - WALHeaderSize) / (WALFrameHeaderSize + int(binary.BigEndian.Uint32(wal[8:])))),
+	}
+}
+
+func (db *unregisteredDB) registerDriven(t testing.TB, server *Server, replicated uint64) {
+	t.Helper()
+	body := fmt.Sprintf(`{"path": %q, "replica_url": %q, "replicated_txid": %d, "retention": false}`, db.path, db.replica, replicated)
+	rec := httptest.NewRecorder()
+	server.handleRegisterDriven(rec, httptest.NewRequest(http.MethodPost, "/register-driven", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register-driven status=%d body=%s, want 200", rec.Code, rec.Body)
 	}
 }
 

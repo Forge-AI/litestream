@@ -22,7 +22,17 @@ import (
 	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
-type deleteDeniedClient struct{ *file.ReplicaClient }
+type deleteDeniedClient struct {
+	*file.ReplicaClient
+	compactedLevelLists atomic.Int64
+}
+
+func (c *deleteDeniedClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	if level > 0 && level < litestream.SnapshotLevel {
+		c.compactedLevelLists.Add(1)
+	}
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
 
 func (c *deleteDeniedClient) DeleteLTXFiles(ctx context.Context, files []*ltx.FileInfo) error {
 	return fmt.Errorf("AccessDenied: delete of %d files refused", len(files))
@@ -72,7 +82,7 @@ func TestDB_BehindReplicaTakesBaselineAboveSnapshot(t *testing.T) {
 			writeBehindFixtureDB(old, 7)
 			data, err := os.ReadFile(old)
 			mustBehind(err)
-			client := &deleteDeniedClient{file.NewReplicaClient(filepath.Join(root, "remote"))}
+			client := &deleteDeniedClient{ReplicaClient: file.NewReplicaClient(filepath.Join(root, "remote"))}
 			for i := ltx.TXID(1); i <= 9; i++ {
 				publishBehindFixture(ctx, client, 0, i, i, data)
 			}
@@ -104,6 +114,7 @@ func TestDB_BehindReplicaTakesBaselineAboveSnapshot(t *testing.T) {
 			db := litestream.NewDB(current)
 			db.Replica = litestream.NewReplicaWithClient(db, client)
 			db.Replica.SetPos(ltx.Pos{TXID: initialReplicaTXID})
+			db.Replica.LastUploadedTXID = initialReplicaTXID
 			db.Replica.MonitorEnabled = false
 			newData, err := os.ReadFile(current)
 			mustBehind(err)
@@ -112,10 +123,14 @@ func TestDB_BehindReplicaTakesBaselineAboveSnapshot(t *testing.T) {
 			before, err := db.Pos()
 			mustBehind(err)
 			db.MonitorInterval = 0
+			beforeOpen := client.compactedLevelLists.Load()
 			mustBehind(db.Open())
 			defer db.Close(context.Background())
 			err = db.SyncAndWait(ctx)
 			mustBehind(err)
+			if listed := client.compactedLevelLists.Load() - beforeOpen; listed != 0 {
+				t.Errorf("the open listed levels 1 to 8 %d times, want none: level 0 holds a file and only a snapshot can pass it", listed)
+			}
 			t.Logf("local_before=%s replicated=%s", before.TXID, db.Replica.Pos().TXID)
 			if db.Replica.Pos().TXID <= snapshot.MaxTXID {
 				t.Errorf("replicated transaction %s reuses history covered by old snapshot %s", db.Replica.Pos().TXID, snapshot.MaxTXID)
