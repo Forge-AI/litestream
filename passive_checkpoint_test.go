@@ -231,13 +231,11 @@ func TestDB_AWriterCommitsWithoutWaitingWhileASnapshotCopiesTheDatabase(t *testi
 			},
 		},
 		{
-			reason: "full or restart checkpoint detected, snapshotting",
+			reason: "wal restarted, snapshotting",
 			force: func(t *testing.T, db *DB, writer *sql.DB) {
 				withoutReadLock(t, db, func() {
 					checkpointWAL(t, writer, "RESTART")
-					insertRows(t, writer, 100, 104)
-					checkpointWAL(t, writer, "RESTART")
-					insertRows(t, writer, 200, 200)
+					insertRows(t, writer, 100, 100)
 				})
 			},
 		},
