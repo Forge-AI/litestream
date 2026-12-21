@@ -424,12 +424,13 @@ func (db *countedDB) write(t *testing.T, store *Store, i int) {
 
 type countedClient struct {
 	ReplicaClient
-	calls          atomic.Int64
-	lists          atomic.Int64
-	writes         atomic.Int64
-	snapshotWrites atomic.Int64
-	refusing       atomic.Bool
-	down           *atomic.Bool
+	calls               atomic.Int64
+	lists               atomic.Int64
+	wholeLevelZeroLists atomic.Int64
+	writes              atomic.Int64
+	snapshotWrites      atomic.Int64
+	refusing            atomic.Bool
+	down                *atomic.Bool
 }
 
 func (c *countedClient) call() error {
@@ -447,6 +448,9 @@ var errNetworkDown = errors.New("dial tcp: connect: network is unreachable")
 
 func (c *countedClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
 	c.lists.Add(1)
+	if level == 0 && seek == 0 {
+		c.wholeLevelZeroLists.Add(1)
+	}
 	if err := c.call(); err != nil {
 		return nil, err
 	}
