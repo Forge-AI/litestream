@@ -455,6 +455,16 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var handover *HandoverProof
+	if req.DrivenReplica != nil {
+		opened, status, err := s.openDriven(expandedPath, *req.DrivenReplica)
+		if err != nil {
+			writeJSONError(w, status, err.Error(), nil)
+			return
+		}
+		handover = opened.Handover
+	}
+
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	stop := context.AfterFunc(s.ctx, cancel)
@@ -513,15 +523,19 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 		Path:           expandedPath,
 		TXID:           result.TXID,
 		ReplicatedTXID: result.ReplicatedTXID,
+		Handover:       handover,
 	})
 }
 
-// SyncRequest is the request body for the /sync endpoint.
+// SyncRequest is the request body for the /sync endpoint. A request that
+// names a replica opens a database the store does not hold open, as
+// /register-driven does, before it syncs.
 type SyncRequest struct {
-	Path       string `json:"path"`
-	Wait       bool   `json:"wait,omitempty"`
-	Checkpoint bool   `json:"checkpoint,omitempty"`
-	Timeout    int    `json:"timeout,omitempty"`
+	Path string `json:"path"`
+	*DrivenReplica
+	Wait       bool `json:"wait,omitempty"`
+	Checkpoint bool `json:"checkpoint,omitempty"`
+	Timeout    int  `json:"timeout,omitempty"`
 	// Stall, in seconds, ends the sync only once it moves no bytes for that
 	// long, in place of Timeout.
 	Stall int   `json:"stall,omitempty"`
@@ -530,10 +544,11 @@ type SyncRequest struct {
 
 // SyncResponse is the response body for the /sync endpoint.
 type SyncResponse struct {
-	Status         string `json:"status"`
-	Path           string `json:"path"`
-	TXID           uint64 `json:"txid"`
-	ReplicatedTXID uint64 `json:"replicated_txid"`
+	Status         string         `json:"status"`
+	Path           string         `json:"path"`
+	TXID           uint64         `json:"txid"`
+	ReplicatedTXID uint64         `json:"replicated_txid"`
+	Handover       *HandoverProof `json:"handover,omitempty"`
 }
 
 func (s *Server) handleHold(w http.ResponseWriter, r *http.Request) {
@@ -683,7 +698,12 @@ type RegisterDatabaseRequest struct {
 // only when /sync wakes it, and its registration replaces a stopped one.
 // Retention, when set, is the database's own and only narrows the store's.
 type RegisterDrivenRequest struct {
-	Path             string `json:"path"`
+	Path string `json:"path"`
+	DrivenReplica
+}
+
+// DrivenReplica is the replica and position a sync-driven database opens with.
+type DrivenReplica struct {
 	ReplicaURL       string `json:"replica_url"`
 	Head             string `json:"head,omitempty"`
 	HandoverTXID     uint64 `json:"handover_txid,omitempty"`
@@ -839,23 +859,27 @@ func (s *Server) handleRegisterDriven(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if existing := s.store.FindDB(expandedPath); existing != nil && existing.IsOpen() {
-		writeJSON(w, http.StatusOK, RegisterDatabaseResponse{
-			Status: "already_registered",
-			Path:   expandedPath,
-		})
+	registered, status, err := s.openDriven(expandedPath, req.DrivenReplica)
+	if err != nil {
+		writeJSONError(w, status, err.Error(), nil)
 		return
+	}
+	writeJSON(w, http.StatusOK, registered)
+}
+
+func (s *Server) openDriven(expandedPath string, req DrivenReplica) (RegisterDatabaseResponse, int, error) {
+	held := RegisterDatabaseResponse{Status: "already_registered", Path: expandedPath}
+	if existing := s.store.FindDB(expandedPath); existing != nil && existing.IsOpen() {
+		return held, 0, nil
 	} else if existing != nil {
 		if err := s.store.UnregisterDB(s.ctx, expandedPath); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to replace stopped database: %v", err), nil)
-			return
+			return held, http.StatusInternalServerError, fmt.Errorf("failed to replace stopped database: %w", err)
 		}
 	}
 
 	client, err := NewReplicaClientFromURL(req.ReplicaURL)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid replica url: %v", err), nil)
-		return
+		return held, http.StatusBadRequest, fmt.Errorf("invalid replica url: %w", err)
 	}
 
 	db := NewDB(expandedPath)
@@ -880,34 +904,23 @@ func (s *Server) handleRegisterDriven(w http.ResponseWriter, r *http.Request) {
 	replica.LastUploadedTXID = ltx.TXID(req.ReplicatedTXID)
 	db.Replica = replica
 
-	held, err := s.store.RegisterDB(db)
+	registered, err := s.store.RegisterDB(db)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to register database: %v", err), nil)
-		return
+		return held, http.StatusInternalServerError, fmt.Errorf("failed to register database: %w", err)
 	}
-	if held != db {
-		writeJSON(w, http.StatusOK, RegisterDatabaseResponse{
-			Status: "already_registered",
-			Path:   expandedPath,
-		})
-		return
+	if registered != db {
+		return held, 0, nil
 	}
 
 	var handover *HandoverProof
 	if req.HandoverTXID != 0 {
 		proof, err := db.ProveHandover(s.ctx)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to prove hand-over: %v", err), nil)
-			return
+			return held, http.StatusInternalServerError, fmt.Errorf("failed to prove hand-over: %w", err)
 		}
 		handover = &proof
 	}
-
-	writeJSON(w, http.StatusOK, RegisterDatabaseResponse{
-		Status:   "registered",
-		Path:     expandedPath,
-		Handover: handover,
-	})
+	return RegisterDatabaseResponse{Status: "registered", Path: expandedPath, Handover: handover}, 0, nil
 }
 
 func (s *Server) handleUnregister(w http.ResponseWriter, r *http.Request) {
