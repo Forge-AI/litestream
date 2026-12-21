@@ -34,7 +34,7 @@ Increasing file offsets
 +------------------------+
 ```
 
-A WAL can restart without changing its allocated file length. `DB.Sync`, `verifyAndSyncWithExecutor`, and `detectFullCheckpoint` handle generation changes; a file-size-only polling example would miss them. Inspect the wal-index helpers and fallback behavior before treating shared-memory hints as authoritative.
+A WAL can restart without changing its allocated file length. `DB.Sync` and `verifyAndSyncWithExecutor` handle generation changes; a file-size-only polling example would miss them. Inspect the wal-index helpers and fallback behavior before treating shared-memory hints as authoritative.
 
 The WAL header fields below are four bytes each, except the two eight-byte pairs. Offsets are from the start of the WAL. See [SQLite's WAL header layout](https://sqlite.org/fileformat.html#walformat) and `WALReader.readHeader`.
 

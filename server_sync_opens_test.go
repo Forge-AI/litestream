@@ -165,54 +165,64 @@ func TestServer_ASyncThatOpensWithAHandoverClaimAnswersItsProof(t *testing.T) {
 }
 
 func TestServer_AWriteCheckpointedIntoAClosedDatabaseReachesTheReplicaOnItsNextSync(t *testing.T) {
-	server := NewServer(NewStore(nil, CompactionLevels{{Level: 0}}))
-	db := seedUnregistered(t, t.TempDir(), 0)
-	opened := db.mustSync(t, server, 0)
-	app := db.write(t, 1)
-	t.Cleanup(func() { _ = app.Close() })
-	for row := 2; row <= 4; row++ {
-		if _, err := app.Exec(`INSERT INTO t VALUES (?)`, row); err != nil {
-			t.Fatal(err)
-		}
-	}
-	closed := db.mustSync(t, server, opened.ReplicatedTXID)
-	db.unregister(t, server)
-	shipped := db.walEnd(t)
+	for name, checkpoint := range map[string]string{
+		"a checkpoint that truncates the WAL":                              "TRUNCATE",
+		"a passive checkpoint, then a write over the start of the old WAL": "PASSIVE",
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := NewServer(NewStore(nil, CompactionLevels{{Level: 0}}))
+			db := seedUnregistered(t, t.TempDir(), 0)
+			opened := db.mustSync(t, server, 0)
+			app := db.write(t, 1)
+			t.Cleanup(func() { _ = app.Close() })
+			for row := 2; row <= 4; row++ {
+				if _, err := app.Exec(`INSERT INTO t VALUES (?)`, row); err != nil {
+					t.Fatal(err)
+				}
+			}
+			closed := db.mustSync(t, server, opened.ReplicatedTXID)
+			db.unregister(t, server)
+			shipped := db.walEnd(t)
 
-	if _, err := app.Exec(`CREATE TABLE written_while_closed AS SELECT 2 AS id`); err != nil {
-		t.Fatal(err)
-	}
-	var busy, logged, checkpointed int
-	if err := app.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logged, &checkpointed); err != nil || busy != 0 || checkpointed != logged {
-		t.Fatalf("checkpoint busy=%d folded %d of %d frames err=%v, want the write folded into the database file", busy, checkpointed, logged, err)
-	}
-	if _, err := app.Exec(`INSERT INTO t VALUES (5)`); err != nil {
-		t.Fatal(err)
-	}
-	restarted := db.walEnd(t)
-	if restarted.Salt == shipped.Salt {
-		t.Fatalf("the WAL kept salt %d across the checkpoint, want a new log", shipped.Salt)
-	}
+			if _, err := app.Exec(`CREATE TABLE written_while_closed AS SELECT 2 AS id`); err != nil {
+				t.Fatal(err)
+			}
+			var busy, logged, checkpointed int
+			if err := app.QueryRow(`PRAGMA wal_checkpoint(`+checkpoint+`)`).Scan(&busy, &logged, &checkpointed); err != nil || busy != 0 || checkpointed != logged {
+				t.Fatalf("checkpoint busy=%d folded %d of %d frames err=%v, want the write folded into the database file", busy, checkpointed, logged, err)
+			}
+			if _, err := app.Exec(`INSERT INTO t VALUES (5)`); err != nil {
+				t.Fatal(err)
+			}
+			restarted := db.walEnd(t)
+			if restarted.Salt == shipped.Salt {
+				t.Fatalf("the WAL kept salt %d across the checkpoint, want a new log", shipped.Salt)
+			}
+			if checkpoint == "PASSIVE" && restarted.Frames <= shipped.Frames {
+				t.Fatalf("the WAL holds %d frames after the checkpoint and %d were shipped, want the new log written over the start of the old frames", restarted.Frames, shipped.Frames)
+			}
 
-	code, reopened := syncThrough(t, server, fmt.Sprintf(`{"path": %q, "replica_url": %q, "replicated_txid": %d, "retention": false, "wait": true}`, db.path, db.replica, closed.ReplicatedTXID))
-	t.Cleanup(func() { _ = server.store.UnregisterDB(context.Background(), db.path) })
-	if code != http.StatusOK || reopened.TXID == 0 || reopened.ReplicatedTXID != reopened.TXID {
-		t.Fatalf("status=%d txid=%d replicated through %d, want the reopened database caught up", code, reopened.TXID, reopened.ReplicatedTXID)
-	}
+			code, reopened := syncThrough(t, server, fmt.Sprintf(`{"path": %q, "replica_url": %q, "replicated_txid": %d, "retention": false, "wait": true}`, db.path, db.replica, closed.ReplicatedTXID))
+			t.Cleanup(func() { _ = server.store.UnregisterDB(context.Background(), db.path) })
+			if code != http.StatusOK || reopened.TXID == 0 || reopened.ReplicatedTXID != reopened.TXID {
+				t.Fatalf("status=%d txid=%d replicated through %d, want the reopened database caught up", code, reopened.TXID, reopened.ReplicatedTXID)
+			}
 
-	options := NewRestoreOptions()
-	options.OutputPath = filepath.Join(t.TempDir(), "restored")
-	if err := NewReplicaWithClient(nil, db.client).Restore(context.Background(), options); err != nil {
-		t.Fatal(err)
-	}
-	restored, err := sql.Open("sqlite", options.OutputPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = restored.Close() })
-	var id int
-	if err := restored.QueryRow(`SELECT id FROM written_while_closed`).Scan(&id); err != nil || id != 2 {
-		t.Fatalf("the replica restores id=%d err=%v from the table written and checkpointed while the database was closed, after a sync that answered caught up at txid %d, want 2", id, err, reopened.TXID)
+			options := NewRestoreOptions()
+			options.OutputPath = filepath.Join(t.TempDir(), "restored")
+			if err := NewReplicaWithClient(nil, db.client).Restore(context.Background(), options); err != nil {
+				t.Fatal(err)
+			}
+			restored, err := sql.Open("sqlite", options.OutputPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = restored.Close() })
+			var id int
+			if err := restored.QueryRow(`SELECT id FROM written_while_closed`).Scan(&id); err != nil || id != 2 {
+				t.Fatalf("the replica restores id=%d err=%v from the table written and checkpointed while the database was closed, after a sync that answered caught up at txid %d, want 2", id, err, reopened.TXID)
+			}
+		})
 	}
 }
 
