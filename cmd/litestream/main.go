@@ -783,10 +783,6 @@ type CompactionLevelConfig struct {
 
 // DBConfig represents the configuration for a single database or directory of databases.
 type DBConfig struct {
-	HandoverTXID uint64            `yaml:"handover-txid"`
-	HandoverWAL  litestream.WALEnd `yaml:"handover-wal"`
-	BaseTXID     uint64            `yaml:"base-txid"`
-
 	Path               string         `yaml:"path"`
 	Dir                string         `yaml:"dir"`       // Directory to scan for databases
 	Pattern            string         `yaml:"pattern"`   // File pattern to match (e.g., "*.db", "*.sqlite")
@@ -800,10 +796,7 @@ type DBConfig struct {
 	BusyTimeout        *time.Duration `yaml:"busy-timeout"`
 	MinCheckpointPageN *int           `yaml:"min-checkpoint-page-count"`
 	TruncatePageN      *int           `yaml:"truncate-page-n"`
-	JournalSizeLimit   *int64         `yaml:"journal-size-limit"`
 	MaxSyncWALBytes    *int64         `yaml:"max-sync-wal-bytes"`
-	SyncDriven         bool           `yaml:"sync-driven"`
-	Retention          *bool          `yaml:"retention"`
 
 	RestoreIfDBNotExists bool `yaml:"restore-if-db-not-exists"`
 
@@ -824,8 +817,6 @@ func NewDBFromConfig(dbc *DBConfig) (*litestream.DB, error) {
 
 	// Initialize database with given path.
 	db := litestream.NewDB(configPath)
-	db.SetHandover(litestream.Handover{TXID: ltx.TXID(dbc.HandoverTXID), WAL: dbc.HandoverWAL})
-	db.BaseTXID = ltx.TXID(dbc.BaseTXID)
 
 	// Override default database settings if specified in configuration.
 	if dbc.MetaPath != nil {
@@ -851,15 +842,8 @@ func NewDBFromConfig(dbc *DBConfig) (*litestream.DB, error) {
 	if dbc.TruncatePageN != nil {
 		db.TruncatePageN = *dbc.TruncatePageN
 	}
-	if dbc.JournalSizeLimit != nil {
-		db.JournalSizeLimit = *dbc.JournalSizeLimit
-	}
 	if dbc.MaxSyncWALBytes != nil {
 		db.MaxSyncWALBytes = *dbc.MaxSyncWALBytes
-	}
-	db.SyncDriven = dbc.SyncDriven
-	if dbc.Retention != nil {
-		db.RetentionEnabled = *dbc.Retention
 	}
 
 	// Instantiate and attach replica.
@@ -1202,9 +1186,6 @@ type ReplicaSettings struct {
 	// Disabled by default to prevent silent data loss scenarios.
 	AutoRecover *bool `yaml:"auto-recover"`
 
-	// Head is the full key of the chat's head object.
-	Head string `yaml:"head"`
-
 	// S3 settings
 	AccessKeyID         string    `yaml:"access-key-id"`
 	SecretAccessKey     string    `yaml:"secret-access-key"`
@@ -1233,9 +1214,6 @@ type ReplicaSettings struct {
 	AccountName string `yaml:"account-name"`
 	AccountKey  string `yaml:"account-key"`
 	SASToken    string `yaml:"sas-token"`
-
-	CredentialsURL   string `yaml:"credentials-url"`
-	CredentialsToken string `yaml:"credentials-token"`
 
 	// SFTP settings
 	Host             string `yaml:"host"`
@@ -1270,10 +1248,6 @@ type ReplicaSettings struct {
 		Identities []string `yaml:"identities"`
 		Recipients []string `yaml:"recipients"`
 	} `yaml:"age"`
-}
-
-func (rs *ReplicaSettings) credentialSource() litestream.CredentialSource {
-	return litestream.CredentialSource{URL: rs.CredentialsURL, Token: rs.CredentialsToken}
 }
 
 // SetDefaults merges default settings from src into the current ReplicaSettings.
@@ -1457,7 +1431,6 @@ func NewReplicaFromConfig(c *ReplicaConfig, db *litestream.DB) (_ *litestream.Re
 
 	// Build replica.
 	r := litestream.NewReplica(db)
-	r.HeadKey = c.Head
 	if v := c.SyncInterval; v != nil {
 		r.SyncInterval = *v
 	}
@@ -1760,7 +1733,6 @@ func NewS3ReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (_ *s
 	client := s3.NewReplicaClient()
 	client.AccessKeyID = c.AccessKeyID
 	client.SecretAccessKey = c.SecretAccessKey
-	client.Credentials = c.credentialSource()
 	client.Bucket = bucket
 	client.Path = configPath
 	client.Region = region
@@ -1871,7 +1843,6 @@ func newGSReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (_ *g
 	client := gs.NewReplicaClient()
 	client.Bucket = bucket
 	client.Path = configPath
-	client.Credentials = c.credentialSource()
 	return client, nil
 }
 
@@ -1889,7 +1860,6 @@ func newABSReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (_ *
 	client.AccountName = c.AccountName
 	client.AccountKey = c.AccountKey
 	client.SASToken = c.SASToken
-	client.Credentials = c.credentialSource()
 	client.Bucket = c.Bucket
 	client.Path = c.Path
 	client.Endpoint = c.Endpoint

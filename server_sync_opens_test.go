@@ -23,6 +23,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/superfly/ltx"
 )
 
@@ -159,38 +160,83 @@ func TestServer_ASyncThatOpensWithAHandoverClaimAnswersItsProof(t *testing.T) {
 		t.Fatalf("a claim at the copy's own position %d answered %+v, want it continued there", position, claimed.Handover)
 	}
 	if _, held := syncThrough(t, server, db.claiming(position)); held.Handover == nil || *held.Handover != *claimed.Handover {
-		t.Fatalf("a sync naming the same claim on the open database answered %+v, want the proof %+v again, as /start answers it", held.Handover, claimed.Handover)
+		t.Fatalf("a sync naming the same claim on the open database answered %+v, want the proof %+v again", held.Handover, claimed.Handover)
 	}
 }
 
-func TestServer_ASyncOnADatabaseHeldWithAnUnprovenClaimAnswersItsProof(t *testing.T) {
+func TestServer_ADatabaseASyncOpenedCheckpointsOnceASyncLeavesItsWALPastTheThreshold(t *testing.T) {
 	server := NewServer(NewStore(nil, CompactionLevels{{Level: 0}}))
-	db, position := heldWithAnUnprovenClaim(t, server, t.TempDir())
-	for _, call := range []string{"the first sync", "a retried sync"} {
-		code, synced := syncThrough(t, server, db.claiming(position))
-		if code != http.StatusOK || synced.Handover == nil || !synced.Handover.Continued || synced.Handover.TXID != position {
-			t.Fatalf("%s naming the claim at position %d answered status=%d proof=%+v, want it continued there, as /start answers it", call, position, code, synced.Handover)
+	seeded := seedUnregistered(t, t.TempDir(), 0)
+	seeded.mustSync(t, server, 0)
+	db := server.store.FindDB(seeded.path)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+	app, err := sql.Open("sqlite", db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	synced := func(row int) work {
+		t.Helper()
+		if _, err := app.Exec(`INSERT INTO t VALUES (?)`, row); err != nil {
+			t.Fatal(err)
 		}
+		if _, err := server.store.SyncDB(context.Background(), db.Path(), true, false); err != nil {
+			t.Fatal(err)
+		}
+		return idleWork([]*DB{db})
 	}
-	if unclaimed := db.mustSync(t, server, position); unclaimed.Handover != nil {
-		t.Fatalf("a sync that names no claim answered the proof %+v, want none", unclaimed.Handover)
+	before := idleWork([]*DB{db})
+	under := synced(1)
+	if under.passive != before.passive || under.truncate != before.truncate {
+		t.Fatalf("a write synced under the WAL threshold went from %+v to %+v, want no checkpoint", before, under)
+	}
+	db.MinCheckpointPageN = 1
+	past := synced(2)
+	if past.passive != under.passive+1 || past.truncate != under.truncate {
+		t.Fatalf("a write synced past the WAL threshold went from %+v to %+v, want one PASSIVE checkpoint and no TRUNCATE", under, past)
+	}
+	if _, err := server.store.SyncDB(context.Background(), db.Path(), true, false); err != nil {
+		t.Fatal(err)
+	}
+	if idle := idleWork([]*DB{db}); idle.passive != past.passive || idle.truncate != past.truncate {
+		t.Fatalf("a sync with nothing new went from %+v to %+v, want no checkpoint", past, idle)
 	}
 }
 
-func TestServer_ARegisterOfADatabaseHeldWithAnUnprovenClaimLeavesItsProofToStart(t *testing.T) {
+func TestServer_ASyncThatOpensAStoppedDatabaseTakesTheReplicaAndRetentionItNames(t *testing.T) {
+	dir := t.TempDir()
 	server := NewServer(NewStore(nil, CompactionLevels{{Level: 0}}))
-	db, position := heldWithAnUnprovenClaim(t, server, t.TempDir())
-	rec := httptest.NewRecorder()
-	server.handleRegisterDriven(rec, httptest.NewRequest(http.MethodPost, "/register-driven", strings.NewReader(db.claiming(position))))
-	var registered RegisterDatabaseResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &registered); err != nil || rec.Code != http.StatusOK || registered.Status != "already_registered" || registered.Handover != nil {
-		t.Fatalf("register-driven status=%d body=%s err=%v, want already_registered with no proof", rec.Code, rec.Body, err)
+	seeded := seedUnregistered(t, dir, 0)
+	seeded.mustSync(t, server, 0)
+	stopped := server.store.FindDB(seeded.path)
+	stop := httptest.NewRecorder()
+	server.handleStop(stop, httptest.NewRequest(http.MethodPost, "/stop", strings.NewReader(fmt.Sprintf(`{"path": %q}`, seeded.path))))
+	if stop.Code != http.StatusOK {
+		t.Fatalf("stop status=%d body=%s, want 200", stop.Code, stop.Body)
 	}
-	rec = httptest.NewRecorder()
-	server.handleStart(rec, httptest.NewRequest(http.MethodPost, "/start", strings.NewReader(fmt.Sprintf(`{"path": %q, "handover_txid": %d}`, db.path, position))))
-	var started StartResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &started); err != nil || rec.Code != http.StatusOK || started.Status != "already_running" || started.Handover == nil || !started.Handover.Continued || started.Handover.TXID != position {
-		t.Fatalf("start status=%d body=%s err=%v, want already_running with the claim continued at position %d", rec.Code, rec.Body, err, position)
+	if err := os.RemoveAll(stopped.MetaPath()); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(dir, "moved")
+	code, _ := syncThrough(t, server, fmt.Sprintf(`{"path": %q, "replica_url": %q, "retention": false, "journal_size_limit": 0}`, seeded.path, "file://"+moved))
+	db := server.store.FindDB(seeded.path)
+	if code != http.StatusOK || db == stopped {
+		t.Fatalf("status=%d, want the stopped database replaced by a fresh open", code)
+	}
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+	if db.RetentionEnabled {
+		t.Fatal("the database took the store's retention over the false it opened with")
+	}
+	if db.JournalSizeLimit != 0 {
+		t.Fatalf("journal size limit=%d, want the opened 0", db.JournalSizeLimit)
+	}
+	app := seeded.write(t, 1)
+	t.Cleanup(func() { _ = app.Close() })
+	if _, err := server.store.SyncDB(context.Background(), seeded.path, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if shipped, err := os.ReadDir(LTXLevelDir(moved, 0)); err != nil || len(shipped) == 0 {
+		t.Fatalf("the moved replica holds %d files (%v), want the write shipped there", len(shipped), err)
 	}
 }
 
@@ -438,23 +484,6 @@ func closedAtItsLastUpload(t testing.TB, server *Server, dir string, i int) (*un
 	return db, uploaded.ReplicatedTXID
 }
 
-func heldWithAnUnprovenClaim(t testing.TB, server *Server, dir string) (*unregisteredDB, uint64) {
-	t.Helper()
-	db, position := closedAtItsLastUpload(t, server, dir, 0)
-	held := NewDB(db.path)
-	held.SyncDriven = true
-	held.RetentionEnabled = false
-	held.SetHandover(Handover{TXID: ltx.TXID(position)})
-	held.Replica = NewReplica(held)
-	held.Replica.Client = db.client
-	held.Replica.LastUploadedTXID = ltx.TXID(position)
-	if _, err := server.store.RegisterDB(held); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = server.store.UnregisterDB(context.Background(), db.path) })
-	return db, position
-}
-
 func (db *unregisteredDB) claiming(position uint64) string {
 	return fmt.Sprintf(`{"path": %q, "replica_url": %q, "replicated_txid": %d, "handover_txid": %d, "retention": false, "wait": true}`, db.path, db.replica, position, position)
 }
@@ -564,4 +593,21 @@ func monitorGoroutines(t testing.TB) int {
 		t.Fatal(err)
 	}
 	return strings.Count(stacks.String(), "litestream.(*DB).monitor(") + strings.Count(stacks.String(), "litestream.(*Replica).monitor(")
+}
+
+type work struct {
+	syncs, passive, truncate float64
+	replicated               time.Time
+}
+
+func idleWork(dbs []*DB) (w work) {
+	for _, db := range dbs {
+		w.syncs += testutil.ToFloat64(syncNCounterVec.WithLabelValues(db.Path()))
+		w.passive += testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModePassive))
+		w.truncate += testutil.ToFloat64(checkpointNCounterVec.WithLabelValues(db.Path(), CheckpointModeTruncate))
+		if at := db.LastSuccessfulSyncAt(); at.After(w.replicated) {
+			w.replicated = at
+		}
+	}
+	return w
 }
