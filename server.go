@@ -82,7 +82,6 @@ func NewServer(store *Store) *Server {
 	mux.HandleFunc("POST /stop", s.handleStop)
 	mux.HandleFunc("GET /txid", s.handleTXID)
 	mux.HandleFunc("POST /register", s.handleRegister)
-	mux.HandleFunc("POST /register-driven", s.handleRegisterDriven)
 	mux.HandleFunc("POST /unregister", s.handleUnregister)
 	mux.HandleFunc("POST /sync", s.handleSync)
 	mux.HandleFunc("POST /hold", s.handleHold)
@@ -220,22 +219,10 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if db.IsOpen() {
 		status = "already_running"
 	} else {
-		db.SetHandover(Handover{TXID: ltx.TXID(req.HandoverTXID), WAL: req.HandoverWAL})
-		db.BaseTXID = ltx.TXID(req.BaseTXID)
 		if err := s.store.EnableDB(ctx, expandedPath); err != nil {
-			db.SetHandover(Handover{})
 			writeJSONError(w, http.StatusInternalServerError, err.Error(), nil)
 			return
 		}
-	}
-	var handover *HandoverProof
-	if req.HandoverTXID != 0 && db.HandoverClaimed() {
-		proof, err := db.ProveHandover(ctx)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error(), nil)
-			return
-		}
-		handover = &proof
 	}
 	txID, err := s.storeTXID(expandedPath)
 	if err != nil {
@@ -244,10 +231,9 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, StartResponse{
-		Status:   status,
-		Path:     expandedPath,
-		TXID:     txID,
-		Handover: handover,
+		Status: status,
+		Path:   expandedPath,
+		TXID:   txID,
 	})
 }
 
@@ -393,19 +379,15 @@ func writeJSONError(w http.ResponseWriter, status int, message string, details i
 
 // StartRequest is the request body for the /start endpoint.
 type StartRequest struct {
-	Path         string `json:"path"`
-	Timeout      int    `json:"timeout,omitempty"`
-	HandoverTXID uint64 `json:"handover_txid,omitempty"`
-	HandoverWAL  WALEnd `json:"handover_wal"`
-	BaseTXID     uint64 `json:"base_txid,omitempty"`
+	Path    string `json:"path"`
+	Timeout int    `json:"timeout,omitempty"`
 }
 
 // StartResponse is the response body for the /start endpoint.
 type StartResponse struct {
-	Status   string         `json:"status"`
-	Path     string         `json:"path"`
-	TXID     uint64         `json:"txid"`
-	Handover *HandoverProof `json:"handover,omitempty"`
+	Status string `json:"status"`
+	Path   string `json:"path"`
+	TXID   uint64 `json:"txid"`
 }
 
 // StopRequest is the request body for the /stop endpoint.
@@ -457,12 +439,11 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 
 	var handover *HandoverProof
 	if req.DrivenReplica != nil {
-		opened, status, err := s.openDriven(expandedPath, *req.DrivenReplica)
-		if err != nil {
+		var status int
+		if handover, status, err = s.openDriven(expandedPath, *req.DrivenReplica); err != nil {
 			writeJSONError(w, status, err.Error(), nil)
 			return
 		}
-		handover = opened.Handover
 	}
 
 	ctx, cancel := context.WithCancel(r.Context())
@@ -536,8 +517,8 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 }
 
 // SyncRequest is the request body for the /sync endpoint. A request that
-// names a replica opens a database the store does not hold open, as
-// /register-driven does, before it syncs.
+// names a replica opens a database the store does not hold open before it
+// syncs.
 type SyncRequest struct {
 	Path string `json:"path"`
 	*DrivenReplica
@@ -687,30 +668,14 @@ type InfoResponse struct {
 
 // RegisterDatabaseRequest is the request body for the /register endpoint.
 type RegisterDatabaseRequest struct {
-	Path                 string `json:"path"`
-	ReplicaURL           string `json:"replica_url"`
-	Head                 string `json:"head,omitempty"`
-	HandoverTXID         uint64 `json:"handover_txid,omitempty"`
-	HandoverWAL          WALEnd `json:"handover_wal"`
-	BaseTXID             uint64 `json:"base_txid,omitempty"`
-	ReplicatedTXID       uint64 `json:"replicated_txid,omitempty"`
-	MonitorIntervalMS    int64  `json:"monitor_interval_ms,omitempty"`
-	SyncIntervalMS       int64  `json:"sync_interval_ms,omitempty"`
-	CheckpointIntervalMS int64  `json:"checkpoint_interval_ms,omitempty"`
-	TruncatePageN        int    `json:"truncate_page_n,omitempty"`
-	JournalSizeLimit     *int64 `json:"journal_size_limit,omitempty"`
-}
-
-// RegisterDrivenRequest is the request body for the /register-driven endpoint.
-// The database runs no loop of its own: it syncs, and checkpoints PASSIVE,
-// only when /sync wakes it, and its registration replaces a stopped one.
-// Retention, when set, is the database's own and only narrows the store's.
-type RegisterDrivenRequest struct {
-	Path string `json:"path"`
-	DrivenReplica
+	Path       string `json:"path"`
+	ReplicaURL string `json:"replica_url"`
 }
 
 // DrivenReplica is the replica and position a sync-driven database opens with.
+// The database runs no loop of its own: it syncs, and checkpoints PASSIVE,
+// only when /sync wakes it, and its open replaces a stopped one. Retention,
+// when set, is the database's own and only narrows the store's.
 type DrivenReplica struct {
 	ReplicaURL       string `json:"replica_url"`
 	Head             string `json:"head,omitempty"`
@@ -726,9 +691,8 @@ type DrivenReplica struct {
 
 // RegisterDatabaseResponse is the response body for the /register endpoint.
 type RegisterDatabaseResponse struct {
-	Status   string         `json:"status"`
-	Path     string         `json:"path"`
-	Handover *HandoverProof `json:"handover,omitempty"`
+	Status string `json:"status"`
+	Path   string `json:"path"`
 }
 
 // UnregisterDatabaseRequest is the request body for the /unregister endpoint.
@@ -785,32 +749,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	// Create new database.
 	db := NewDB(expandedPath)
-	if req.TruncatePageN != 0 {
-		db.TruncatePageN = req.TruncatePageN
-	}
-	if req.JournalSizeLimit != nil {
-		db.JournalSizeLimit = *req.JournalSizeLimit
-	}
-	db.BaseTXID = ltx.TXID(req.BaseTXID)
-	if req.HandoverTXID != 0 {
-		db.SetHandover(Handover{TXID: ltx.TXID(req.HandoverTXID), WAL: req.HandoverWAL})
-	}
-
-	if req.MonitorIntervalMS > 0 {
-		db.MonitorInterval = time.Duration(req.MonitorIntervalMS) * time.Millisecond
-	}
-	if req.CheckpointIntervalMS > 0 {
-		db.CheckpointInterval = time.Duration(req.CheckpointIntervalMS) * time.Millisecond
-	}
 
 	// Create replica and attach client.
 	replica := NewReplica(db)
 	replica.Client = client
-	replica.HeadKey = req.Head
-	replica.LastUploadedTXID = ltx.TXID(req.ReplicatedTXID)
-	if req.SyncIntervalMS > 0 {
-		replica.SyncInterval = time.Duration(req.SyncIntervalMS) * time.Millisecond
-	}
 	db.Replica = replica
 
 	// Register database with store (this also opens the database).
@@ -827,67 +769,24 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var handover *HandoverProof
-	if req.HandoverTXID != 0 {
-		proof, err := db.ProveHandover(s.ctx)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to prove hand-over: %v", err), nil)
-			return
-		}
-		handover = &proof
-	}
-
 	writeJSON(w, http.StatusOK, RegisterDatabaseResponse{
-		Status:   "registered",
-		Path:     expandedPath,
-		Handover: handover,
+		Status: "registered",
+		Path:   expandedPath,
 	})
 }
 
-func (s *Server) handleRegisterDriven(w http.ResponseWriter, r *http.Request) {
-	var req RegisterDrivenRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request body", err.Error())
-		return
-	}
-
-	if req.Path == "" {
-		writeJSONError(w, http.StatusBadRequest, "path required", nil)
-		return
-	}
-
-	if req.ReplicaURL == "" {
-		writeJSONError(w, http.StatusBadRequest, "replica_url required", nil)
-		return
-	}
-
-	expandedPath, err := s.expandPath(req.Path)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid path: %v", err), nil)
-		return
-	}
-
-	registered, status, err := s.openDriven(expandedPath, req.DrivenReplica)
-	if err != nil {
-		writeJSONError(w, status, err.Error(), nil)
-		return
-	}
-	writeJSON(w, http.StatusOK, registered)
-}
-
-func (s *Server) openDriven(expandedPath string, req DrivenReplica) (RegisterDatabaseResponse, int, error) {
-	held := RegisterDatabaseResponse{Status: "already_registered", Path: expandedPath}
+func (s *Server) openDriven(expandedPath string, req DrivenReplica) (*HandoverProof, int, error) {
 	if existing := s.store.FindDB(expandedPath); existing != nil && existing.IsOpen() {
-		return held, 0, nil
+		return nil, 0, nil
 	} else if existing != nil {
 		if err := s.store.UnregisterDB(s.ctx, expandedPath); err != nil {
-			return held, http.StatusInternalServerError, fmt.Errorf("failed to replace stopped database: %w", err)
+			return nil, http.StatusInternalServerError, fmt.Errorf("failed to replace stopped database: %w", err)
 		}
 	}
 
 	client, err := NewReplicaClientFromURL(req.ReplicaURL)
 	if err != nil {
-		return held, http.StatusBadRequest, fmt.Errorf("invalid replica url: %w", err)
+		return nil, http.StatusBadRequest, fmt.Errorf("invalid replica url: %w", err)
 	}
 
 	db := NewDB(expandedPath)
@@ -914,21 +813,20 @@ func (s *Server) openDriven(expandedPath string, req DrivenReplica) (RegisterDat
 
 	registered, err := s.store.RegisterDB(db)
 	if err != nil {
-		return held, http.StatusInternalServerError, fmt.Errorf("failed to register database: %w", err)
+		return nil, http.StatusInternalServerError, fmt.Errorf("failed to register database: %w", err)
 	}
 	if registered != db {
-		return held, 0, nil
+		return nil, 0, nil
 	}
 
-	var handover *HandoverProof
-	if req.HandoverTXID != 0 {
-		proof, err := db.ProveHandover(s.ctx)
-		if err != nil {
-			return held, http.StatusInternalServerError, fmt.Errorf("failed to prove hand-over: %w", err)
-		}
-		handover = &proof
+	if req.HandoverTXID == 0 {
+		return nil, 0, nil
 	}
-	return RegisterDatabaseResponse{Status: "registered", Path: expandedPath, Handover: handover}, 0, nil
+	proof, err := db.ProveHandover(s.ctx)
+	if err != nil {
+		return nil, http.StatusInternalServerError, fmt.Errorf("failed to prove hand-over: %w", err)
+	}
+	return &proof, 0, nil
 }
 
 func (s *Server) handleUnregister(w http.ResponseWriter, r *http.Request) {
